@@ -2,6 +2,8 @@
 
 **English** · [Español](README.es.md)
 
+**▶ Play it: [colombiakart.davidvanegasdev.com](https://colombiakart.davidvanegasdev.com)**
+
 A kart racing game that runs in the browser, set in Colombian cities. Multiplayer is peer-to-peer: the host's phone runs the room and friends join by scanning a QR code. It was built as an advergame, so the billboards along the track show your own projects.
 
 - **Game:** TypeScript + Babylon.js.

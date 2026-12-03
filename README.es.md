@@ -2,6 +2,8 @@
 
 [English](README.md) · **Español**
 
+**▶ Juega aquí: [colombiakart.davidvanegasdev.com](https://colombiakart.davidvanegasdev.com)**
+
 Juego de karts en el navegador, multijugador P2P y con invitación por QR. Sirve para dar a conocer tus proyectos.
 
 - **Juego:** TypeScript + Babylon.js.
