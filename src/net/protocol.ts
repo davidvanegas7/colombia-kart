@@ -63,6 +63,8 @@ export type ClientMsg =
       fin: boolean;
       /** Banderas: girando, turbo, derrape. */
       f: number;
+      /** Hora del celular (ms) a la que corresponde esta posición. */
+      ts: number;
     }
   /** Usa el poder. Con `back`, las llantas salen hacia atrás. */
   | { t: 'use'; back?: boolean }
@@ -90,6 +92,8 @@ export interface StartMsg {
 
 export interface SnapMsg {
   t: 'snap';
+  /** Hora del anfitrión (ms) a la que corresponden las posiciones. */
+  ts: number;
   k: SnapKart[];
   p: SnapProj[];
   o: SnapHazard[];

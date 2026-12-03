@@ -37,13 +37,53 @@ class Emitter {
   }
 }
 
+/**
+ * Solo en desarrollo: imita una red mala para probar cómo se ve el juego con retraso.
+ * Se activa desde la consola, por ejemplo:
+ *   __ckLag = { base: 60, jitter: 50, stallEvery: 3000, stallMs: 300 }
+ * - base y jitter: retraso fijo y variable de cada mensaje (ms);
+ * - stallEvery y stallMs: cada tanto, un mensaje se atrasa más (como cuando se pierde un paquete).
+ * El canal es ordenado: lo que viene detrás de un mensaje atrasado espera y luego llega en ráfaga.
+ */
+interface LagSim {
+  base: number;
+  jitter: number;
+  stallEvery?: number;
+  stallMs?: number;
+}
+
+function withLag(deliver: (msg: unknown) => void): (msg: unknown) => void {
+  if (!import.meta.env.DEV) return deliver;
+  let lastOut = 0;
+  let nextStall = 0;
+  return (msg) => {
+    const cfg = (window as unknown as { __ckLag?: LagSim }).__ckLag;
+    if (!cfg) {
+      deliver(msg);
+      return;
+    }
+    const now = performance.now();
+    let at = now + cfg.base + Math.random() * cfg.jitter;
+    if (cfg.stallEvery && now >= nextStall) {
+      at += cfg.stallMs ?? 250;
+      nextStall = now + cfg.stallEvery * (0.5 + Math.random());
+    }
+    at = Math.max(at, lastOut);
+    lastOut = at;
+    window.setTimeout(() => deliver(msg), at - now);
+  };
+}
+
 class LocalLink extends Emitter implements Link {
   other!: LocalLink;
+  private deliver: ((msg: unknown) => void) | null = null;
 
   send(msg: unknown): void {
     if (this.closed) return;
     const target = this.other;
-    queueMicrotask(() => target.emitMessage(msg));
+    this.deliver ??= withLag((m) => target.emitMessage(m));
+    const deliver = this.deliver;
+    queueMicrotask(() => deliver(msg));
   }
 
   close(): void {
@@ -89,10 +129,11 @@ export function linkFromConnection(conn: DataConnection): Link {
     if (conn.open) conn.send({ t: 'ping' });
   }, PING_MS);
 
+  const deliver = withLag((data) => em.emitMessage(data));
   conn.on('data', (data) => {
     lastSeen = performance.now();
     if (typeof data === 'object' && data !== null && (data as { t?: unknown }).t === 'ping') return;
-    em.emitMessage(data);
+    deliver(data);
   });
   conn.on('close', finish);
   conn.on('error', finish);

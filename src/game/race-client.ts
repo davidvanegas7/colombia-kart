@@ -19,14 +19,15 @@ import {
 } from '../net/protocol';
 import type { Hud, MapDot } from '../ui/hud';
 import { InputController } from './input';
-import { aiInput, createKart, driftLevel, KART, stepKart, wrapAngle, type KartState, type Obstacle } from './kart';
+import { aiInput, createKart, driftLevel, KART, stepKart, type KartState, type Obstacle } from './kart';
 import { padLane, type Track } from './track';
+import { Glide, RemoteClock } from './netsmooth';
 import { PROJECTILE_KINDS, type KartView, type TireView, type World } from './world';
 
 const SEND_INTERVAL = 0.05;
 const ROLL_MS = 900;
-/** Segundos que se adelanta la posición de los demás karts para compensar el retraso de la red. */
-const LEAD = 0.09;
+/** Milisegundos que se adelanta la posición de los demás karts para compensar el retraso de la red. */
+const LEAD_MS = 50;
 /** Tamaño al que queda un vehículo mientras le dura el efecto del rayo. */
 const ZAP_SCALE = 0.72;
 const ALERTS: Record<WarnKind, string> = {
@@ -37,9 +38,8 @@ const ALERTS: Record<WarnKind, string> = {
 interface RemoteKart extends Obstacle {
   view: KartView;
   h: number;
-  tx: number;
-  tz: number;
-  th: number;
+  /** Suaviza su movimiento entre las posiciones que manda el anfitrión. */
+  glide: Glide;
   flags: number;
   spinPhase: number;
   lean: number;
@@ -52,8 +52,7 @@ interface RemoteKart extends Obstacle {
 
 interface FlyingTire {
   view: TireView;
-  tx: number;
-  tz: number;
+  glide: Glide;
   /** Altura sobre el suelo: la que manda el anfitrión y la que se dibuja (suavizada). */
   ty: number;
   y: number;
@@ -74,6 +73,8 @@ export class RaceClient {
   private readonly own: KartState;
   private readonly ownView: KartView;
   private readonly remotes = new Map<string, RemoteKart>();
+  /** La hora del anfitrión, para saber qué tan vieja es cada posición que llega. */
+  private readonly clock = new RemoteClock();
   private readonly obstacles: RemoteKart[] = [];
   private readonly projectiles = new Map<number, FlyingTire>();
   private readonly hazards = new Map<number, Mesh>();
@@ -130,7 +131,7 @@ export class RaceClient {
       const ch = getCharacter(g.charId);
       const view = world.createKart(ch, g.kartId, g.name);
       const remote: RemoteKart = {
-        view, x: k.x, z: k.z, h: k.h, tx: k.x, tz: k.z, th: k.h,
+        view, x: k.x, z: k.z, h: k.h, glide: new Glide(k.x, k.z, k.h),
         flags: 0, spinPhase: 0, lean: 0, charId: ch.id, scale: 1, idx: k.idx,
       };
       this.remotes.set(g.id, remote);
@@ -292,16 +293,15 @@ export class RaceClient {
   // ------------------------------------------------------------ red
 
   private applySnap(msg: SnapMsg): void {
+    // Cada foto viene con la hora del anfitrión: con eso se sabe qué tan vieja es cada posición.
+    this.clock.mark(msg.ts, performance.now());
     const seen = new Set<string>();
     for (const [id, x, z, h, flags, v] of msg.k) {
       if (id === this.myId) continue;
       const r = this.remotes.get(id);
       if (!r) continue;
       seen.add(id);
-      // Se adelanta un poco según su velocidad: así los choques y adelantamientos se ven donde ocurren.
-      r.tx = x + Math.sin(h) * v * LEAD;
-      r.tz = z + Math.cos(h) * v * LEAD;
-      r.th = h;
+      r.glide.set(x, z, h, v, msg.ts);
       r.flags = flags;
     }
     for (const [id, r] of this.remotes) {
@@ -320,11 +320,10 @@ export class RaceClient {
       if (!p) {
         const view = this.world.createProjectile(PROJECTILE_KINDS[kind] ?? 'straight');
         view.root.position.set(x, this.track.surfaceAt(x, z), z);
-        p = { view, tx: x, tz: z, ty: y, y, idx: this.track.lastIdx };
+        p = { view, glide: new Glide(x, z), ty: y, y, idx: this.track.lastIdx };
         this.projectiles.set(id, p);
       }
-      p.tx = x;
-      p.tz = z;
+      p.glide.track(x, z, msg.ts);
       p.ty = y;
     }
     for (const [id, p] of this.projectiles) {
@@ -412,7 +411,10 @@ export class RaceClient {
           (k.boostT > 0 ? FLAG_BOOST : 0) |
           (k.drift < 0 ? FLAG_DRIFT_LEFT : 0) |
           (k.drift > 0 ? FLAG_DRIFT_RIGHT : 0);
-        this.send({ t: 'state', x: round(k.x), z: round(k.z), h: round(k.h), v: round(k.speed), lap: k.lap, s: round(k.s), fin: k.finished, f: flags });
+        this.send({
+          t: 'state', x: round(k.x), z: round(k.z), h: round(k.h), v: round(k.speed), lap: k.lap, s: round(k.s), fin: k.finished, f: flags,
+          ts: Math.round(performance.now()),
+        });
       }
     }
 
@@ -495,12 +497,14 @@ export class RaceClient {
     this.ownScale += ((k.slowT > 0 ? ZAP_SCALE : 1) - this.ownScale) * Math.min(1, dt * 8);
     v.root.scaling.setAll(this.ownScale);
 
-    // Los demás karts: se suavizan entre las posiciones que manda el anfitrión.
-    const a = 1 - Math.exp(-14 * dt);
+    // Los demás karts: entre una posición y otra del anfitrión siguen avanzando a su velocidad,
+    // y las correcciones se hacen poco a poco. Así no se ven a tirones aunque la red llegue dispareja.
+    const hostNow = this.clock.ready ? this.clock.now(performance.now()) + LEAD_MS : NaN;
     for (const r of this.remotes.values()) {
-      r.x += (r.tx - r.x) * a;
-      r.z += (r.tz - r.z) * a;
-      r.h += wrapAngle(r.th - r.h) * a;
+      r.glide.step(hostNow, dt);
+      r.x = r.glide.x;
+      r.z = r.glide.z;
+      r.h = r.glide.h;
       const near = this.track.nearest(r.x, r.z, r.idx);
       r.idx = near.idx;
       world.placeKart(r.view, r.x, r.z, r.h, near.s);
@@ -532,8 +536,9 @@ export class RaceClient {
     for (const p of this.projectiles.values()) {
       // La sombra se queda en el suelo y la llanta sube: así se nota cuando va por el aire.
       const pos = p.view.root.position;
-      pos.x += (p.tx - pos.x) * pa;
-      pos.z += (p.tz - pos.z) * pa;
+      p.glide.step(hostNow, dt);
+      pos.x = p.glide.x;
+      pos.z = p.glide.z;
       pos.y = this.track.surfaceAt(pos.x, pos.z, p.idx);
       p.idx = this.track.lastIdx;
       p.y += (p.ty - p.y) * pa;

@@ -36,6 +36,8 @@ Vite muestra dos direcciones:
 | Mirar atrás | Mantener **C** (o B) | Mantener el botón **Atrás** |
 
 En desarrollo, la tecla **P** activa un piloto automático, útil para probar.
+Para ver cómo se ve el juego con una conexión mala, escribe esto en la consola del navegador durante una carrera (solo en desarrollo):
+`__ckLag = { base: 60, jitter: 50, stallEvery: 3000, stallMs: 300 }`.
 
 ### Derrape
 
@@ -196,6 +198,7 @@ src/
     kit.ts           piezas para armar el escenario y sombras pintadas en el suelo
     scenery/         lugares de cada ciudad (Bogotá, Cartagena, Medellín)
     race-client.ts   carrera en un celular: física propia + dibujo de lo que manda el anfitrión
+    netsmooth.ts     movimiento fluido de los karts y llantas cuyas posiciones llegan por la red
     showcase.ts      fondo animado de los menús
     input.ts         teclado y botones táctiles
   net/
@@ -213,6 +216,7 @@ Así se reparte el trabajo:
 
 - **Cada celular** mueve su propio kart y le manda su posición al anfitrión 20 veces por segundo.
 - **El anfitrión** decide todo lo demás: qué poder le toca a cada uno, por dónde van las llantas, quién recibe un golpe y quién va primero.
+- **Los demás karts se ven fluidos entre una actualización y otra.** Cada posición viaja con su hora y su velocidad, así que entre una y otra cada kart sigue avanzando solo, y las correcciones se hacen poco a poco (`src/game/netsmooth.ts`). Los tropiezos de la red ya no se ven como frenazos y saltos.
 
 El anfitrión también es jugador: se conecta a su propia sala por un enlace en memoria, así que el código es el mismo para todos. Si algún día quieres un servidor dedicado, `HostRoom` puede correr allí casi sin cambios.
 

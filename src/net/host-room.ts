@@ -15,7 +15,7 @@ import {
 import { BOT_FILL, MAX_PLAYERS } from '../config/network';
 import { getTrack, TRACKS } from '../config/tracks';
 import { getVehicle, VEHICLES, type KartStats } from '../config/vehicles';
-import { aiInput, createKart, emptyKart, KART, progressOf, stepKart, type KartState } from '../game/kart';
+import { aiInput, clamp, createKart, emptyKart, KART, progressOf, stepKart, type KartState } from '../game/kart';
 import { BARRIER_AT, coinPositions, itemBoxPositions, padLane, Track, type BoxSpot } from '../game/track';
 import type { Link } from './link';
 import {
@@ -51,6 +51,8 @@ const KART_HIT_RADIUS = 1.9;
 const RAM_RADIUS = KART.radius * 2 + 0.6;
 const IMMUNE_MS = 1500;
 
+/** Tope (ms) para adelantar la posición de un jugador cuando su último reporte se atrasó. */
+const STATE_AHEAD_MAX = 250;
 const PROJECTILE_SPEED = { straight: 50, homing: 42, leader: 58 } as const;
 const PROJECTILE_KIND_ID = { straight: 0, homing: 1, leader: 2 } as const;
 type ProjectileKind = keyof typeof PROJECTILE_SPEED;
@@ -81,6 +83,9 @@ interface Slot {
   k: KartState;
   /** Banderas que reporta el celular (girando, turbo, derrape). */
   flags: number;
+  /** Hora del celular (ms) de la última posición que mandó, y diferencia entre su reloj y el del anfitrión. */
+  stateTs: number;
+  clockOffset: number;
   /** Poderes guardados (máximo MAX_SLOTS). Se usa el primero. */
   items: ItemSlot[];
   /** Lleva la llanta detrás como escudo. */
@@ -229,6 +234,8 @@ export class HostRoom {
       inRace: false,
       k: emptyKart(),
       flags: 0,
+      stateTs: -1,
+      clockOffset: Infinity,
       items: [],
       holding: false,
       coins: 0,
@@ -285,6 +292,13 @@ export class HostRoom {
         k.s = Number(msg.s) || 0;
         k.finished = !!msg.fin;
         slot.flags = Number(msg.f) | 0;
+        // Cada posición viene marcada con la hora del celular. Con el mensaje que menos tardó
+        // se calcula la diferencia entre los dos relojes, para saber qué tan vieja es cada una.
+        const ts = Number(msg.ts);
+        if (Number.isFinite(ts)) {
+          slot.clockOffset = Math.min(slot.clockOffset + 0.25, performance.now() - ts);
+          slot.stateTs = ts;
+        }
         const near = this.track.nearest(k.x, k.z, k.idx);
         k.idx = near.idx;
         k.lat = near.lat;
@@ -360,6 +374,7 @@ export class HostRoom {
       const sGrid = L - 6 - row * 6 - col * 2.5;
       const lat = col === 0 ? -3.5 : 3.5;
       s.k = createKart(track, sGrid, lat);
+      s.stateTs = -1;
       s.inRace = true;
       s.items = [];
       s.holding = false;
@@ -899,14 +914,26 @@ export class HostRoom {
 
   private broadcastSnap(now: number): void {
     const mask = FLAG_SPIN | FLAG_BOOST | FLAG_DRIFT_LEFT | FLAG_DRIFT_RIGHT;
-    const k: SnapKart[] = this.racers().map((s) => [
+    const k: SnapKart[] = this.racers().map((s) => {
+      // La posición de un jugador llegó hace unos milisegundos: se adelanta a esta hora según su
+      // velocidad. Así todas las posiciones de la foto corresponden al mismo instante, y en las
+      // otras pantallas ese kart no se ve avanzar a tirones.
+      let x = s.k.x;
+      let z = s.k.z;
+      if (!s.isBot && s.stateTs >= 0 && !(s.flags & FLAG_SPIN)) {
+        const age = clamp(now - s.clockOffset - s.stateTs, 0, STATE_AHEAD_MAX) / 1000;
+        x += Math.sin(s.k.h) * s.k.speed * age;
+        z += Math.cos(s.k.h) * s.k.speed * age;
+      }
+      return [
       s.id,
-      r2(s.k.x),
-      r2(s.k.z),
+      r2(x),
+      r2(z),
       r2(s.k.h),
       (s.flags & mask) | (s.holding ? FLAG_HOLD : 0) | (now < s.protectedUntil ? FLAG_PROTECTED : 0) | (now < s.zapUntil ? FLAG_ZAPPED : 0),
       r2(s.k.speed),
-    ]);
+      ];
+    });
     const p: SnapProj[] = this.projectiles.map((pr) => [pr.id, PROJECTILE_KIND_ID[pr.kind], r2(pr.x), r2(pr.z), r2(pr.y)]);
     const o: SnapHazard[] = this.hazards.map((hz) => [hz.id, r2(hz.x), r2(hz.z)]);
     const b: number[] = [];
@@ -917,6 +944,6 @@ export class HostRoom {
     this.coins.forEach((coin, i) => {
       if (coin.activeAt > now) c.push(i);
     });
-    this.broadcast({ t: 'snap', k, p, o, b, c, r: this.ranking }, true);
+    this.broadcast({ t: 'snap', ts: Math.round(now), k, p, o, b, c, r: this.ranking }, true);
   }
 }

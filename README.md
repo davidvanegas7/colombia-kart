@@ -43,6 +43,8 @@ Vite prints two addresses:
 | Look behind | Hold **C** (or B) | Hold the **Atrás** button |
 
 In development, the **P** key turns on an autopilot, which is handy for testing.
+To see how the game looks on a bad connection, type this in the browser console during a race (development only):
+`__ckLag = { base: 60, jitter: 50, stallEvery: 3000, stallMs: 300 }`.
 
 ### Drifting
 
@@ -202,6 +204,7 @@ src/
     kit.ts           pieces for building the scenery and shadows painted on the ground
     scenery/         landmarks of each city (Bogotá, Cartagena, Medellín)
     race-client.ts   a race on one phone: its own physics + drawing what the host sends
+    netsmooth.ts     smooth movement for karts and tires whose positions arrive over the network
     showcase.ts      animated background of the menus
     input.ts         keyboard and touch buttons
   net/
@@ -219,6 +222,7 @@ The work is split like this:
 
 - **Each phone** moves its own kart and sends its position to the host 20 times per second.
 - **The host** decides everything else: which power-up each racer gets, where the tires go, who gets hit and who is in first place.
+- **Other karts stay smooth between updates.** Every position travels with its timestamp and speed, so between one update and the next each kart keeps moving on its own, and corrections are blended in gradually (`src/game/netsmooth.ts`). Network hiccups no longer show up as stop-and-go movement.
 
 The host is also a player: it connects to its own room through an in-memory link, so the code is the same for everyone. If you ever want a dedicated server, `HostRoom` can run there almost unchanged.
 
