@@ -1,0 +1,40 @@
+{
+  "name": "colombia-kart",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Browser kart racing through Colombian cities. Peer-to-peer multiplayer over WebRTC: the host phone runs the room and friends join by scanning a QR code.",
+  "keywords": [
+    "game",
+    "kart",
+    "racing",
+    "babylonjs",
+    "webrtc",
+    "peerjs",
+    "p2p",
+    "multiplayer",
+    "typescript",
+    "vite",
+    "colombia"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/davidvanegas7/colombia-kart.git"
+  },
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@babylonjs/core": "^9.38.1",
+    "peerjs": "^1.5.5",
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "@types/qrcode": "^1.5.6",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1"
+  }
+}
