@@ -14,6 +14,8 @@ export interface SessionOptions {
   link: Link;
   peer: Peer;
   room: HostRoom | null;
+  /** Código para entrar a la sala escribiéndolo. */
+  roomCode: string;
   inviteUrl: string;
   qrDataUrl: string;
   /** Vuelve a la portada, opcionalmente con un mensaje. */
@@ -69,6 +71,7 @@ export class Session {
       case 'boost':
       case 'zap':
       case 'protect':
+      case 'toss':
       case 'warn':
       case 'blocked':
       case 'fx':
@@ -101,6 +104,7 @@ export class Session {
       lobby: this.lobby,
       myId: this.myId,
       isHost: this.isHost,
+      roomCode: this.o.roomCode,
       inviteUrl: this.o.inviteUrl,
       qrDataUrl: this.o.qrDataUrl,
       onTrack: (trackId) => this.send({ t: 'setTrack', trackId }),

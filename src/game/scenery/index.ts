@@ -1,18 +1,20 @@
 import type { Kit } from '../kit';
 import { bogota } from './bogota';
+import { cali } from './cali';
 import { cartagena } from './cartagena';
 import { cloud, flagPole, grandstand } from './common';
 import { medellin } from './medellin';
+import { structures } from './structures';
 
 /** Zona de salida: tribuna con público y banderas. */
 function startArea(k: Kit): void {
-  const L = k.track.length;
-  const stand = k.spot(L - 24, 'out', 13.5);
+  const s0 = k.track.startS;
+  const stand = k.spot(s0 - 24, 'out', 13.5);
   k.claim(stand.x, stand.z, 17);
   grandstand(k, stand, 30);
   for (const s of [9, 21, 33]) {
     for (const side of ['in', 'out'] as const) {
-      const sp = k.spot(s, side, 9.3);
+      const sp = k.spot(s0 + s, side, 9.3);
       k.claim(sp.x, sp.z, 1.5);
       flagPole(k, sp);
     }
@@ -38,6 +40,8 @@ function clouds(k: Kit): void {
 
 /** Arma el escenario de la pista: la zona de salida, la ciudad y las nubes. */
 export function buildScenery(k: Kit): void {
+  // Túneles, puentes y río van primero: reservan su sitio para que nada más caiga encima.
+  structures(k);
   startArea(k);
   switch (k.track.def.id) {
     case 'bogota':
@@ -48,6 +52,9 @@ export function buildScenery(k: Kit): void {
       break;
     case 'medellin':
       medellin(k);
+      break;
+    case 'cali':
+      cali(k);
       break;
   }
   clouds(k);

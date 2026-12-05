@@ -172,9 +172,12 @@ export class Kit {
     return this.track.groundAt(x, z);
   }
 
-  /** Distancia al borde de la pista. */
+  /** Distancia al borde de la pista (o a la orilla del río, si queda más cerca: ahí tampoco se construye). */
   edge(x: number, z: number): number {
-    return this.track.edgeDistance(x, z);
+    const t = this.track;
+    const road = t.edgeDistance(x, z);
+    const river = t.def.river;
+    return river ? Math.min(road, t.riverDistance(x, z) - river.half - 13) : road;
   }
 
   rand(a: number, b: number): number {
@@ -465,6 +468,55 @@ export class Kit {
   tube(mat: string, path: Vector3[], radius: number): Mesh {
     const mesh = MeshBuilder.CreateTube('p', { path, radius, tessellation: 5, cap: Mesh.CAP_ALL }, this.scene);
     return this.add(mesh, mat, 0, 0, 0);
+  }
+
+  /**
+   * Franja entre dos líneas de puntos (muros, techos y pisos que siguen la pista). Las dos líneas tienen
+   * la misma cantidad de puntos. `face(i)` dice hacia dónde mira la cara en el tramo i (para la luz).
+   * @param tile tamaño en el mundo de una repetición de la textura: [a lo largo, a lo ancho]
+   */
+  strip(mat: string, a: Vector3[], b: Vector3[], face: (i: number) => Vector3, tile: [number, number] = [12, 6.4]): Mesh {
+    const positions: number[] = [];
+    const uvs: number[] = [];
+    const indices: number[] = [];
+    let u = 0;
+    for (let i = 0; i < a.length; i++) {
+      if (i > 0) u += Vector3.Distance(a[i], a[i - 1]);
+      positions.push(a[i].x, a[i].y, a[i].z, b[i].x, b[i].y, b[i].z);
+      uvs.push(u / tile[0], 0, u / tile[0], Vector3.Distance(a[i], b[i]) / tile[1]);
+    }
+    const tri = (i1: number, i2: number, i3: number, w: Vector3) => {
+      // Misma convención que VertexData.ComputeNormals: n = (p1 - p2) x (p3 - p2).
+      const ux = positions[i1 * 3] - positions[i2 * 3];
+      const uy = positions[i1 * 3 + 1] - positions[i2 * 3 + 1];
+      const uz = positions[i1 * 3 + 2] - positions[i2 * 3 + 2];
+      const vx = positions[i3 * 3] - positions[i2 * 3];
+      const vy = positions[i3 * 3 + 1] - positions[i2 * 3 + 1];
+      const vz = positions[i3 * 3 + 2] - positions[i2 * 3 + 2];
+      const dot = (uy * vz - uz * vy) * w.x + (uz * vx - ux * vz) * w.y + (ux * vy - uy * vx) * w.z;
+      if (dot >= 0) indices.push(i1, i2, i3);
+      else indices.push(i3, i2, i1);
+    };
+    for (let i = 0; i < a.length - 1; i++) {
+      const w = face(i);
+      const i0 = i * 2;
+      tri(i0, i0 + 1, i0 + 2, w);
+      tri(i0 + 1, i0 + 3, i0 + 2, w);
+    }
+    const normals: number[] = [];
+    VertexData.ComputeNormals(positions, indices, normals);
+    const vd = new VertexData();
+    vd.positions = positions;
+    vd.indices = indices;
+    vd.normals = normals;
+    vd.uvs = uvs;
+    const mesh = new Mesh('strip', this.scene);
+    vd.applyToMesh(mesh);
+    const parent = this.parent;
+    this.parent = null;
+    this.add(mesh, mat, 0, 0, 0);
+    this.parent = parent;
+    return mesh;
   }
 
   plane(mat: string, w: number, h: number, x: number, y: number, z: number, o?: PartOpts): Mesh {

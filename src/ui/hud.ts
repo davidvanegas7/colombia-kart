@@ -1,3 +1,4 @@
+import { sound } from '../audio/sound';
 import { getCharacter } from '../config/characters';
 import { COIN_ICON, MAX_COINS } from '../config/items';
 import { pilotArt } from './art';
@@ -63,7 +64,10 @@ export class Hud {
             <div class="chip hud-coins" data-coins>${COIN_ICON}<span>0</span></div>
           </div>
           <div class="hud-center">
-            <div class="chip hud-time" data-time>0:00.0</div>
+            <div class="hud-clock">
+              <div class="chip hud-time" data-time>0:00.0</div>
+              <button class="chip hud-sound" data-sound type="button"></button>
+            </div>
             <div class="hud-alert" data-alert></div>
             <div class="hud-status" data-status></div>
             <div class="hud-place" data-place></div>
@@ -98,6 +102,7 @@ export class Hud {
       </div>`;
     const q = (sel: string) => container.querySelector(sel) as HTMLElement;
     this.el = q('.hud');
+    sound.bindToggle(q('[data-sound]'));
     this.controls = q('[data-controls]') ?? this.el;
     this.rankEl = q('[data-rank]');
     this.lapEl = q('[data-lap]');
@@ -127,10 +132,11 @@ export class Hud {
     });
   }
 
-  setLap(lap: number, laps: number): void {
+  /** @param word "Vuelta" en un circuito; "Tramo" en un recorrido de un solo sentido */
+  setLap(lap: number, laps: number, word = 'Vuelta'): void {
     const shown = Math.min(Math.max(lap, 1), laps);
-    this.set('lap', `${shown}/${laps}`, () => {
-      this.lapEl.textContent = `Vuelta ${shown}/${laps}`;
+    this.set('lap', `${word} ${shown}/${laps}`, () => {
+      this.lapEl.textContent = `${word} ${shown}/${laps}`;
     });
   }
 
@@ -185,9 +191,9 @@ export class Hud {
     });
   }
 
-  /** Estado del jugador: protegido, golpeado por el rayo, o nada. */
+  /** Estado del jugador: invencible, golpeado por el rayo, o nada. */
   setStatus(kind: 'protected' | 'zapped' | '', seconds = 0): void {
-    const text = kind === 'protected' ? `🛡️ Protegido ${seconds}s` : kind === 'zapped' ? `⚡ Lento ${seconds}s` : '';
+    const text = kind === 'protected' ? `✨ Invencible ${seconds}s` : kind === 'zapped' ? `⚡ Lento ${seconds}s` : '';
     this.set('status', `${kind}|${text}`, () => {
       this.statusEl.textContent = text;
       this.statusEl.className = `hud-status${kind ? ` show ${kind}` : ''}`;
@@ -248,8 +254,12 @@ export class Hud {
 
   // ------------------------------------------------------------ mapa
 
-  /** Prepara el mapa del circuito: se dibuja una sola vez y luego solo se mueven los corredores. */
-  initMap(points: { x: number; z: number }[]): void {
+  /**
+   * Prepara el mapa del circuito: se dibuja una sola vez y luego solo se mueven los corredores.
+   * @param open recorrido de un solo sentido: no se cierra, y se marca la meta al final
+   * @param tunnels tramos que van bajo tierra, como rangos de índices de `points`: se pintan en gris
+   */
+  initMap(points: { x: number; z: number }[], open = false, tunnels: [number, number][] = []): void {
     const css = this.mapCanvas.clientWidth || 120;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const size = Math.round(css * dpr);
@@ -287,7 +297,7 @@ export class Hud {
         if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       });
-      ctx.closePath();
+      if (!open) ctx.closePath();
     };
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
@@ -299,19 +309,37 @@ export class Hud {
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
     ctx.lineWidth = size * 0.045;
     ctx.stroke();
-    // Línea de salida
-    if (points.length > 1) {
-      const [x0, y0] = this.toMap(points[0].x, points[0].z);
-      const [x1, y1] = this.toMap(points[1].x, points[1].z);
+    // Los túneles se pintan en gris: se nota por dónde se va bajo tierra.
+    for (const [from, to] of tunnels) {
+      ctx.beginPath();
+      for (let i = from; i <= to && i < points.length; i++) {
+        const [x, y] = this.toMap(points[i].x, points[i].z);
+        if (i === from) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.lineCap = 'butt';
+      ctx.strokeStyle = '#8d99ae';
+      ctx.lineWidth = size * 0.045;
+      ctx.stroke();
+      ctx.lineCap = 'round';
+    }
+    // Línea de salida (y, en un recorrido abierto, la meta al otro extremo).
+    const mark = (a: number, b: number, color: string) => {
+      const [x0, y0] = this.toMap(points[a].x, points[a].z);
+      const [x1, y1] = this.toMap(points[b].x, points[b].z);
       const len = Math.hypot(x1 - x0, y1 - y0) || 1;
       const nx = (-(y1 - y0) / len) * size * 0.05;
       const ny = ((x1 - x0) / len) * size * 0.05;
       ctx.beginPath();
       ctx.moveTo(x0 - nx, y0 - ny);
       ctx.lineTo(x0 + nx, y0 + ny);
-      ctx.strokeStyle = '#fcd116';
+      ctx.strokeStyle = color;
       ctx.lineWidth = size * 0.03;
       ctx.stroke();
+    };
+    if (points.length > 1) {
+      mark(0, 1, '#fcd116');
+      if (open) mark(points.length - 1, points.length - 2, '#ce1126');
     }
     this.mapBase = base;
   }

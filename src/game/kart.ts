@@ -1,6 +1,6 @@
 import { COIN_SPEED, ZAP_SPEED } from '../config/items';
 import type { KartStats } from '../config/vehicles';
-import { BARRIER_AT, PAD, padAt, type Track } from './track';
+import { PAD, padAt, type Track } from './track';
 
 export interface KartState {
   x: number;
@@ -50,6 +50,8 @@ export interface KartInput {
 export interface Obstacle {
   x: number;
   z: number;
+  /** Muestra de la pista en la que va: en un cruce, el que va por el puente no choca con el del túnel. */
+  idx?: number;
 }
 
 export const KART = {
@@ -61,8 +63,8 @@ export const KART = {
   turn: 2.1,
   boostSpeed: 46,
   offroadFactor: 0.5,
-  /** Hasta dónde puede salirse el kart de la pista (queda justo antes de la barrera). */
-  wallMargin: BARRIER_AT - 1.1,
+  /** Qué tan cerca de la barrera puede llegar el centro del kart. */
+  wallGap: 1.1,
   spinTime: 1.3,
   /** Radio del kart para los choques entre vehículos. */
   radius: 1.25,
@@ -110,13 +112,13 @@ export function createKart(track: Track, s: number, lat: number): KartState {
   const p = track.pointAt(s);
   const x = p.x + p.nx * lat;
   const z = p.z + p.nz * lat;
-  const near = track.nearest(x, z);
+  const near = track.nearest(x, z, track.indexAt(s));
   return { ...emptyKart(), x, z, h: Math.atan2(p.tx, p.tz), idx: near.idx, s: near.s, lat: near.lat };
 }
 
 /** Progreso total en la carrera; sirve para ordenar posiciones. */
-export function progressOf(k: Pick<KartState, 'lap' | 's'>, trackLength: number): number {
-  return k.lap * trackLength + k.s;
+export function progressOf(k: Pick<KartState, 'lap' | 's'>, track: Track): number {
+  return track.progress(k.lap, k.s);
 }
 
 function updateProgress(k: KartState, track: Track, laps: number): void {
@@ -125,6 +127,20 @@ function updateProgress(k: KartState, track: Track, laps: number): void {
   k.idx = near.idx;
   k.s = near.s;
   k.lat = near.lat;
+  if (track.open) {
+    // Recorrido abierto: no se dan vueltas. Cada tramo cuenta como una, y la meta está al final.
+    const over = track.lastOver;
+    if (over !== 0) {
+      // Los extremos del recorrido están cerrados: no se puede seguir de largo.
+      const p = track.samples[k.idx];
+      k.x -= p.tx * over;
+      k.z -= p.tz * over;
+      if (k.speed * over > 0) k.speed = 0;
+    }
+    k.lap = k.s >= track.finishS ? laps + 1 : k.s < track.startS ? 0 : Math.min(laps, track.sectionAt(k.s));
+    if (!k.finished && k.lap > laps) k.finished = true;
+    return;
+  }
   const L = track.length;
   if (prevS > 0.7 * L && k.s < 0.3 * L) {
     // Cruzó la línea hacia adelante.
@@ -146,11 +162,12 @@ function updateProgress(k: KartState, track: Track, laps: number): void {
  * Cada kart se aparta la mitad de lo que se pisa con el otro (el otro hace lo mismo desde su lado),
  * y si va de frente contra él, pierde velocidad.
  */
-function collide(k: KartState, others: readonly Obstacle[], dt: number): void {
+function collide(k: KartState, others: readonly Obstacle[], dt: number, track: Track): void {
   const min = KART.radius * 2;
   const fx = Math.sin(k.h);
   const fz = Math.cos(k.h);
   for (const o of others) {
+    if (o.idx !== undefined && !track.sameLevel(k.idx, o.idx)) continue;
     const dx = k.x - o.x;
     const dz = k.z - o.z;
     const d2 = dx * dx + dz * dz;
@@ -244,13 +261,16 @@ export function stepKart(
   k.h = wrapAngle(k.h + rate * KART.turn * stats.handling * dt);
   k.slip += (k.drift * KART.driftSlip - k.slip) * Math.min(1, dt * 5);
 
+  // En un recorrido abierto, el que ya llegó frena solo antes de que se acabe la calle.
+  if (track.open && k.finished) k.speed = Math.min(k.speed, Math.max(0, (track.length - 16 - k.s) * 0.7));
+
   // Al derrapar, el kart apunta más hacia la curva de lo que realmente avanza.
   const dir = k.h - k.slip;
   k.x += Math.sin(dir) * k.speed * dt;
   k.z += Math.cos(dir) * k.speed * dt;
 
   // Protegido, los demás no lo mueven: sigue derecho (y el anfitrión golpea al que se le atraviese).
-  if (others && others.length > 0 && !k.invincible) collide(k, others, dt);
+  if (others && others.length > 0 && !k.invincible) collide(k, others, dt, track);
 
   updateProgress(k, track, laps);
 
@@ -266,8 +286,8 @@ export function stepKart(
     k.pad = -1;
   }
 
-  // Barrera a los lados de la pista.
-  const lim = track.halfWidth + KART.wallMargin;
+  // Barrera a los lados de la pista (en el puente y en el túnel queda pegada a la carretera).
+  const lim = track.halfWidth + track.wall[k.idx] - KART.wallGap;
   if (Math.abs(k.lat) > lim) {
     const p = track.samples[k.idx];
     const sg = Math.sign(k.lat);

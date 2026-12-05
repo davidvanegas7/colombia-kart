@@ -40,14 +40,14 @@ export const ITEMS: Record<ItemType, ItemDef> = {
     name: 'Rayo',
     icon: '⚡',
     charges: 1,
-    description: 'Le cae un rayo a todos los demás: pierden los poderes que tengan guardados y andan más lento por unos segundos.',
+    description: 'Le cae un rayo a todos los demás: pierden los poderes que tengan guardados y 3 monedas, y andan más lento por unos segundos.',
   },
   fruit: {
     name: 'Chontaduro',
     icon: FRUIT_ICON,
     charges: 1,
     description:
-      'Te protege unos segundos: ningún poder te afecta, ni el rayo; el pasto y las flechas rojas no te frenan, y si chocas con otro vehículo tú sigues derecho y el otro sale golpeado. Mientras dura, tu vehículo se ve amarillo, azul y rojo.',
+      'Te vuelve invencible unos segundos: ningún poder te afecta, ni el rayo; el pasto y las flechas rojas no te frenan, y si chocas con otro vehículo tú sigues derecho y el otro sale golpeado. Mientras dura, tu vehículo destella de todos los colores dentro de una burbuja de energía.',
   },
   coin: { name: 'Monedas', icon: COIN_ICON, charges: 1, description: 'Te da 2 monedas. Entre más monedas tengas, más rápido vas.' },
 };
@@ -61,7 +61,7 @@ export const HOLDABLE: readonly ItemType[] = ['tire', 'tire3', 'homing'];
 export const MAX_COINS = 10;
 /** Cuánto sube la velocidad máxima por cada moneda (0.012 = 1,2 %; con 10 monedas, 12 %). */
 export const COIN_SPEED = 0.012;
-/** Monedas que se pierden al recibir un golpe (llanta, aceite, onda expansiva). */
+/** Monedas que se pierden al recibir un golpe (llanta, aceite, onda expansiva, valla de obra) o cuando te cae el rayo. */
 export const COINS_LOST_ON_HIT = 3;
 /** Monedas que da el poder “Monedas” y las que da cada moneda de la pista. */
 export const COINS_FROM_ITEM = 2;
@@ -80,7 +80,7 @@ export const ITEM_TIPS: { title: string; text: string }[] = [
   { title: 'Dos poderes', text: 'Guardas hasta 2. Se usa primero el del círculo grande.' },
   { title: 'Caja doble', text: 'Casi todas las cajas dan 1 poder. La azul da 2, pero es una rareza: hay una sola por pista, pegada al borde.' },
   { title: 'Flechas', text: 'Las flechas verdes de la carretera te dan un impulso. Las rojas apuntan al revés y te frenan: esquívalas.' },
-  { title: 'Monedas', text: `Recoge las de la pista (máximo ${MAX_COINS}). Cada una te hace un poco más rápido; si te golpean, pierdes ${COINS_LOST_ON_HIT}.` },
+  { title: 'Monedas', text: `Recoge las de la pista (máximo ${MAX_COINS}). Cada una te hace un poco más rápido; si te golpean o te cae el rayo, pierdes ${COINS_LOST_ON_HIT}.` },
   { title: 'Escudo', text: 'Mantén presionado el botón del poder con una llanta: la llevas detrás y te protege de otra llanta. Al soltar, la lanzas.' },
   { title: 'Hacia atrás', text: 'Con flecha abajo (o Freno en celular) al lanzar, la llanta sale hacia atrás.' },
   { title: 'Mirar atrás', text: 'Mantén la tecla C (o el botón Atrás en celular) para ver quién viene detrás.' },

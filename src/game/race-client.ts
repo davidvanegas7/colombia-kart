@@ -11,6 +11,7 @@ import {
   FLAG_PROTECTED,
   FLAG_SPIN,
   FLAG_ZAPPED,
+  type HitCause,
   type ItemSlot,
   type RaceMsg,
   type SnapMsg,
@@ -20,7 +21,8 @@ import {
 import type { Hud, MapDot } from '../ui/hud';
 import { InputController } from './input';
 import { aiInput, createKart, driftLevel, KART, stepKart, type KartState, type Obstacle } from './kart';
-import { padLane, type Track } from './track';
+import { padLane, worksLane, worksPositions, type Track, type Works } from './track';
+import { sound } from '../audio/sound';
 import { Glide, RemoteClock } from './netsmooth';
 import { PROJECTILE_KINDS, type KartView, type TireView, type World } from './world';
 
@@ -28,8 +30,12 @@ const SEND_INTERVAL = 0.05;
 const ROLL_MS = 900;
 /** Milisegundos que se adelanta la posición de los demás karts para compensar el retraso de la red. */
 const LEAD_MS = 50;
+/** Cuánto más rápido suena la música en la última vuelta. */
+const LAST_LAP_RATE = 1.35;
 /** Tamaño al que queda un vehículo mientras le dura el efecto del rayo. */
 const ZAP_SCALE = 0.72;
+/** En el último tramo de la invencibilidad la burbuja titila para avisar que se acaba. */
+const PROTECT_ENDING_MS = 1500;
 const ALERTS: Record<WarnKind, string> = {
   homing: '🎯 ¡Te persigue una llanta roja!',
   leader: '👑 ¡Te cae la llanta dorada!',
@@ -76,6 +82,11 @@ export class RaceClient {
   /** La hora del anfitrión, para saber qué tan vieja es cada posición que llega. */
   private readonly clock = new RemoteClock();
   private readonly obstacles: RemoteKart[] = [];
+  /** Nombre de cada corredor, para decir quién te pegó. */
+  private readonly names = new Map<string, string>();
+  /** Vallas de obra de la pista, y cuáles están tumbadas ahora. */
+  private readonly works: Works[];
+  private worksDown: ReadonlySet<number> = new Set();
   private readonly projectiles = new Map<number, FlyingTire>();
   private readonly hazards = new Map<number, Mesh>();
   private readonly incoming = new Map<number, WarnKind>();
@@ -105,6 +116,9 @@ export class RaceClient {
   private fovExtra = 0;
   private bodyYaw = 0;
   private lastLapShown = 0;
+  private lastThunder = 0;
+  /** "Vuelta" en un circuito; "Tramo" en un recorrido de un solo sentido. */
+  private lapWord = 'Vuelta';
   /** Último lugar anunciado (con la vuelta), para no repetirlo mientras se pasa por él. */
   private lastPlace = '';
   private autopilot = false;
@@ -114,6 +128,9 @@ export class RaceClient {
     this.world = world;
     this.track = world.track;
     this.laps = start.laps;
+    this.lapWord = this.track.open ? 'Tramo' : 'Vuelta';
+    this.works = worksPositions(this.track);
+    for (const g of start.grid) this.names.set(g.id, g.name);
     this.myId = myId;
     this.hud = hud;
     this.send = send;
@@ -143,15 +160,20 @@ export class RaceClient {
     this.input = new InputController(hud.controls);
     this.input.onItemDown = () => this.onItemDown();
     this.input.onItemUp = () => this.onItemUp();
-    hud.setLap(1, this.laps);
+    hud.setLap(1, this.laps, this.lapWord);
     hud.setSlots([]);
     hud.setCoins(0);
     hud.setRacers(start.grid.map((g) => ({ id: g.id, name: g.name, charId: g.charId })));
     hud.setRanking(this.order, myId);
     // El mapa usa una de cada tres muestras de la pista: alcanza para dibujarla.
-    hud.initMap(this.track.samples.filter((_, i) => i % 3 === 0));
+    hud.initMap(
+      this.track.samples.filter((_, i) => i % 3 === 0),
+      this.track.open,
+      this.track.tunnels.map((tn) => [Math.ceil(tn.from / 3), Math.floor(tn.to / 3)]),
+    );
     world.setBoxes(null);
     world.setCoins(null);
+    world.setWorks(null);
     world.setStartLights(0);
     this.placeViews(0);
 
@@ -197,6 +219,8 @@ export class RaceClient {
         this.raceStart = performance.now();
         this.world.setStartLights(0, true);
         this.hud.message('¡YA!', 900);
+        sound.play('go');
+        sound.music(this.track.def.id);
         break;
       case 'snap':
         this.applySnap(msg);
@@ -205,6 +229,7 @@ export class RaceClient {
         this.slots = msg.slots;
         const until = performance.now() + ROLL_MS;
         for (const id of msg.rolled) this.rollUntil.set(id, until);
+        if (msg.rolled.length > 0) sound.play('item_get');
         for (const id of [...this.rollUntil.keys()]) {
           if (!msg.slots.some((s) => s.id === id)) this.rollUntil.delete(id);
         }
@@ -214,52 +239,91 @@ export class RaceClient {
       }
       case 'coins':
         // Las monedas las lleva el anfitrión; aquí solo cambian la velocidad máxima.
+        if (msg.n > this.own.coins) sound.play('coin');
         this.own.coins = msg.n;
         this.hud.setCoins(msg.n);
         break;
-      case 'hit':
+      case 'hit': {
         this.own.spinT = KART.spinTime;
         this.own.speed *= 0.25;
         this.own.drift = 0;
         this.own.driftT = 0;
-        this.hud.message('¡Auch!', 700, false);
+        // Se dice con qué te pegaron y quién fue (lo que pegó también se ve rebotar sobre el kart).
+        const who = msg.from ? this.names.get(msg.from) : undefined;
+        const text: Record<HitCause, string> = {
+          tire: who ? `🛞 ¡Te pegó la llanta de ${who}!` : '🛞 ¡Te pegó una llanta!',
+          homing: who ? `🎯 ¡La llanta roja de ${who}!` : '🎯 ¡Te alcanzó la llanta roja!',
+          leader: '👑 ¡Te pegó la llanta dorada!',
+          blast: '💥 ¡Te alcanzó la onda de la dorada!',
+          oil: who ? `🛢️ ¡Pisaste el aceite de ${who}!` : '🛢️ ¡Pisaste tu propio aceite!',
+          ram: who ? `🛡️ ¡Te embistió ${who}!` : '🛡️ ¡Te embistieron!',
+          works: '🚧 ¡Chocaste con la obra!',
+        };
+        this.hud.message(text[msg.by] ?? '¡Auch!', 1700, false);
+        sound.play(msg.by === 'works' ? 'crash' : 'hit');
         if (navigator.vibrate) navigator.vibrate(120);
         break;
+      }
+      case 'toss': {
+        const view = msg.id === this.myId ? this.ownView : this.remotes.get(msg.id)?.view;
+        if (view) this.world.coinToss(view);
+        if (msg.id === this.myId) sound.play('coin_toss');
+        break;
+      }
       case 'boost':
         this.own.boostT = msg.dur;
+        sound.play('turbo');
         break;
       case 'zap':
         // El anfitrión solo manda el rayo a quien NO está protegido. Si llega, la protección ya terminó:
-        // se apaga aquí también para que nunca se vea "Protegido" y "Lento" al mismo tiempo.
+        // se apaga aquí también para que nunca se vea "Invencible" y "Lento" al mismo tiempo.
         this.protectedUntil = 0;
         this.own.slowT = msg.dur;
         this.own.boostT = 0;
         this.holdId = null;
         this.hud.message('⚡ ¡Te cayó el rayo!', 1400, false);
+        sound.play('bolt');
         if (navigator.vibrate) navigator.vibrate([80, 40, 80]);
         break;
       case 'protect':
         this.protectedUntil = performance.now() + msg.dur * 1000;
         this.own.slowT = 0;
-        this.hud.message('🛡️ ¡Protegido!', 1000, false);
+        this.hud.message('✨ ¡Invencible!', 1000, false);
+        sound.play('protect');
         break;
       case 'warn':
         this.incoming.set(msg.id, msg.kind);
+        sound.play('alert');
         if (navigator.vibrate) navigator.vibrate([60, 60, 60]);
         break;
       case 'blocked':
         this.hud.message('🛡️ ¡Bloqueada!', 900, false);
+        sound.play('block');
         break;
-      case 'fx':
-        if (msg.kind === 'blast') {
-          this.world.blast(msg.x, msg.z, BLAST_RADIUS);
+      case 'fx': {
+        // Lo que pasa cerca se oye; lo que pasa lejos, cada vez menos.
+        const dist = Math.hypot(msg.x - this.own.x, msg.z - this.own.z);
+        const near = Math.max(0, 1 - dist / 70);
+        if (msg.kind === 'hit') {
+          this.world.impact(msg.x, msg.z, msg.i, msg.by);
+          // (Mi propio golpe ya sonó con el aviso que me llega a mí.)
+          if (dist > 3) sound.play(msg.by === 'works' ? 'crash' : 'hit', near * 0.6);
+        } else if (msg.kind === 'blast') {
+          this.world.blast(msg.x, msg.z, msg.i, BLAST_RADIUS);
+          sound.play('explosion', 0.35 + near * 0.65);
         } else if (msg.kind === 'bolt') {
-          this.world.bolt(msg.x, msg.z);
+          this.world.bolt(msg.x, msg.z, msg.i);
           this.hud.flash();
+          // Caen varios rayos a la vez (uno por corredor): el trueno suena una sola vez.
+          const now = performance.now();
+          if (now - this.lastThunder > 400 && this.own.slowT <= 0) sound.play('bolt', 0.6);
+          this.lastThunder = now;
         } else {
-          this.world.blast(msg.x, msg.z, 3, '#e2e8f0');
+          this.world.blast(msg.x, msg.z, msg.i, 3, '#e2e8f0');
+          sound.play('block', near * 0.7);
         }
         break;
+      }
     }
   }
 
@@ -278,6 +342,9 @@ export class RaceClient {
       this.send({ t: 'hold', on: true });
     } else {
       this.send({ t: 'use' });
+      // Los demás poderes suenan cuando el anfitrión confirma su efecto (turbo, rayo, protección, monedas).
+      if (first.item === 'leader') sound.play('throw');
+      else if (first.item === 'oil') sound.play('oil');
     }
   }
 
@@ -286,8 +353,12 @@ export class RaceClient {
     const stillThere = this.slots[0]?.id === this.holdId;
     this.holdId = null;
     // Con freno o flecha abajo, la llanta sale hacia atrás.
-    if (stillThere && this.phase === 'race') this.send({ t: 'use', back: this.input.isBack() });
-    else this.send({ t: 'hold', on: false });
+    if (stillThere && this.phase === 'race') {
+      this.send({ t: 'use', back: this.input.isBack() });
+      sound.play('throw');
+    } else {
+      this.send({ t: 'hold', on: false });
+    }
   }
 
   // ------------------------------------------------------------ red
@@ -296,13 +367,15 @@ export class RaceClient {
     // Cada foto viene con la hora del anfitrión: con eso se sabe qué tan vieja es cada posición.
     this.clock.mark(msg.ts, performance.now());
     const seen = new Set<string>();
-    for (const [id, x, z, h, flags, v] of msg.k) {
+    for (const [id, x, z, h, flags, v, idx] of msg.k) {
       if (id === this.myId) continue;
       const r = this.remotes.get(id);
       if (!r) continue;
       seen.add(id);
       r.glide.set(x, z, h, v, msg.ts);
       r.flags = flags;
+      // El anfitrión dice en qué tramo de la pista va: en un cruce, eso decide si se dibuja en el puente o en el túnel.
+      r.idx = idx;
     }
     for (const [id, r] of this.remotes) {
       if (!seen.has(id)) {
@@ -314,17 +387,18 @@ export class RaceClient {
     }
 
     const liveP = new Set<number>();
-    for (const [id, kind, x, z, y] of msg.p) {
+    for (const [id, kind, x, z, y, idx] of msg.p) {
       liveP.add(id);
       let p = this.projectiles.get(id);
       if (!p) {
         const view = this.world.createProjectile(PROJECTILE_KINDS[kind] ?? 'straight');
-        view.root.position.set(x, this.track.surfaceAt(x, z), z);
-        p = { view, glide: new Glide(x, z), ty: y, y, idx: this.track.lastIdx };
+        view.root.position.set(x, this.track.surfaceAt(x, z, idx), z);
+        p = { view, glide: new Glide(x, z), ty: y, y, idx };
         this.projectiles.set(id, p);
       }
       p.glide.track(x, z, msg.ts);
       p.ty = y;
+      p.idx = idx;
     }
     for (const [id, p] of this.projectiles) {
       if (!liveP.has(id)) {
@@ -338,9 +412,9 @@ export class RaceClient {
     }
 
     const liveH = new Set<number>();
-    for (const [id, x, z] of msg.o) {
+    for (const [id, x, z, idx] of msg.o) {
       liveH.add(id);
-      if (!this.hazards.has(id)) this.hazards.set(id, this.world.createHazard(x, z, id));
+      if (!this.hazards.has(id)) this.hazards.set(id, this.world.createHazard(x, z, id, idx));
     }
     for (const [id, mesh] of this.hazards) {
       if (!liveH.has(id)) {
@@ -350,6 +424,8 @@ export class RaceClient {
     }
 
     this.world.setBoxes(new Set(msg.b));
+    this.worksDown = new Set(msg.w);
+    this.world.setWorks(this.worksDown);
     this.world.setCoins(new Set(msg.c));
 
     this.order = msg.r;
@@ -370,11 +446,12 @@ export class RaceClient {
       if (left !== this.lastCount && left > 0) {
         this.lastCount = left;
         this.hud.message(String(left), 900);
+        sound.play('countdown');
         this.world.setStartLights(4 - left);
       }
     } else {
       const wasFinished = this.own.finished;
-      const autoLane = padLane(this.track, this.own.s, 0);
+      const autoLane = worksLane(this.track, this.works, this.own.s, padLane(this.track, this.own.s, 0), this.worksDown);
       const input = this.own.finished
         ? { ...aiInput(this.own, this.track, autoLane), throttle: 0.6 }
         : this.autopilot
@@ -389,8 +466,10 @@ export class RaceClient {
       if (this.own.pad !== padBefore && this.own.pad !== 0 && !wasFinished) {
         if (this.own.pad > 0) {
           this.hud.message('⏫ ¡Impulso!', 600, false);
+          sound.play('boost_pad');
         } else {
           this.hud.message('⏬ ¡Flechas rojas!', 800, false);
+          sound.play('slow_pad');
           if (navigator.vibrate) navigator.vibrate(60);
         }
       }
@@ -398,9 +477,24 @@ export class RaceClient {
         this.finishTime = now - this.raceStart;
         this.holdId = null;
         this.hud.message(`¡Llegaste ${this.rank}°!`, 0);
-      } else if (!this.own.finished && this.own.lap === this.laps && this.lastLapShown !== this.laps) {
-        this.lastLapShown = this.laps;
-        this.hud.message('¡Última vuelta!', 1500, false);
+        sound.musicRate(1);
+        sound.duck(4500, 0.25);
+        sound.play('finish');
+      } else if (!this.own.finished && this.own.lap > 1 && this.own.lap > this.lastLapShown) {
+        // En un circuito se avisa la última vuelta; en un recorrido por tramos, cada tramo nuevo con su nombre.
+        this.lastLapShown = this.own.lap;
+        const section = this.track.def.route?.sections[this.own.lap - 1];
+        const last = this.own.lap === this.laps;
+        if (section) this.hud.message(last ? `¡Último tramo! ${section}` : `Tramo ${this.own.lap}: ${section}`, 1800, false);
+        else if (last) this.hud.message('¡Última vuelta!', 1500, false);
+        if (last) {
+          // En la última vuelta (o el último tramo) suena la fanfarria y la música se acelera.
+          sound.duck(2400);
+          sound.play('last_lap');
+          sound.musicRate(LAST_LAP_RATE);
+        } else {
+          sound.play('section');
+        }
       }
       this.sendAcc += dt;
       if (this.sendAcc >= SEND_INTERVAL) {
@@ -425,7 +519,7 @@ export class RaceClient {
   private updateHud(now: number): void {
     const hud = this.hud;
     hud.setRank(this.rank, this.total);
-    hud.setLap(this.own.lap, this.laps);
+    hud.setLap(this.own.lap, this.laps, this.lapWord);
     if (this.phase === 'race') hud.setTime(this.own.finished ? this.finishTime : now - this.raceStart);
     hud.setDrift(this.own.drift !== 0 ? driftLevel(this.own.driftT) : -1);
     hud.setSlots(
@@ -492,7 +586,7 @@ export class RaceClient {
     v.shield.isVisible = this.holdId !== null;
     for (const pivot of v.steer) pivot.rotation.y = this.input.steer * 0.42;
     world.setSparks(v, k.drift !== 0 ? driftLevel(k.driftT) : -1);
-    world.setProtected(v, now < this.protectedUntil);
+    world.setProtected(v, now < this.protectedUntil, this.protectedUntil - now < PROTECT_ENDING_MS);
     // Con el rayo el vehículo se encoge mientras anda lento.
     this.ownScale += ((k.slowT > 0 ? ZAP_SCALE : 1) - this.ownScale) * Math.min(1, dt * 8);
     v.root.scaling.setAll(this.ownScale);
@@ -593,6 +687,8 @@ export class RaceClient {
     this.hazards.clear();
     this.world.setBoxes(null);
     this.world.setCoins(null);
+    this.world.setWorks(null);
+    sound.music(null);
     this.world.setStartLights(0);
   }
 }

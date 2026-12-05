@@ -39,12 +39,19 @@ export const FLAG_PROTECTED = 32;
 /** Le cayó el rayo: anda más lento. */
 export const FLAG_ZAPPED = 64;
 
-/** [id, x, z, rumbo, banderas, velocidad] */
-export type SnapKart = [string, number, number, number, number, number];
-/** [id, tipo (0 recta, 1 perseguidora, 2 al primero), x, z, altura sobre el suelo] */
-export type SnapProj = [number, number, number, number, number];
-/** [id, x, z] */
-export type SnapHazard = [number, number, number];
+/**
+ * La última casilla de cada uno es la muestra de la pista en la que va. En una pista en ocho es lo que
+ * dice si está en el puente o en el túnel, que en el mapa son el mismo punto.
+ */
+/** [id, x, z, rumbo, banderas, velocidad, muestra] */
+export type SnapKart = [string, number, number, number, number, number, number];
+/** [id, tipo (0 recta, 1 perseguidora, 2 al primero), x, z, altura sobre el suelo, muestra] */
+export type SnapProj = [number, number, number, number, number, number];
+/** [id, x, z, muestra] */
+export type SnapHazard = [number, number, number, number];
+
+/** Qué fue lo que le pegó a un kart. */
+export type HitCause = 'tire' | 'homing' | 'leader' | 'blast' | 'oil' | 'ram' | 'works';
 
 /** Qué llanta viene hacia ti. */
 export type WarnKind = 'leader' | 'homing';
@@ -101,6 +108,8 @@ export interface SnapMsg {
   b: number[];
   /** Índices de monedas de la pista que ya se recogieron. */
   c: number[];
+  /** Índices de las vallas de obra que están tumbadas. */
+  w: number[];
   /** Ids en orden de posición. */
   r: string[];
 }
@@ -121,7 +130,10 @@ export type HostMsg =
   | { t: 'items'; slots: ItemSlot[]; rolled: number[] }
   /** Cuántas monedas tienes ahora. */
   | { t: 'coins'; n: number }
-  | { t: 'hit' }
+  /** Te pegaron: con qué y, si aplica, quién fue. */
+  | { t: 'hit'; by: HitCause; from?: string }
+  /** Alguien usó el poder de las monedas: la moneda salta sobre su kart y al caer se le suman. */
+  | { t: 'toss'; id: string }
   | { t: 'boost'; dur: number }
   /** Te cayó el rayo: andas más lento durante `dur` segundos. */
   | { t: 'zap'; dur: number }
@@ -132,12 +144,14 @@ export type HostMsg =
   /** Tu escudo detuvo una llanta. */
   | { t: 'blocked' }
   /** Efecto visual para todos: onda expansiva, choque contra un escudo o rayo. */
-  | { t: 'fx'; kind: 'blast' | 'block' | 'bolt'; x: number; z: number }
+  | { t: 'fx'; kind: 'blast' | 'block' | 'bolt'; x: number; z: number; /** Muestra de la pista donde ocurre. */ i: number }
+  /** Golpe a un kart, para que todos vean qué le pegó (la llanta rebota, salpica el aceite...). */
+  | { t: 'fx'; kind: 'hit'; x: number; z: number; i: number; by: HitCause }
   | ResultsMsg
   | { t: 'wait' }
   | { t: 'kick'; reason: string };
 
 export type RaceMsg = Extract<
   HostMsg,
-  { t: 'go' | 'snap' | 'items' | 'coins' | 'hit' | 'boost' | 'zap' | 'protect' | 'warn' | 'blocked' | 'fx' }
+  { t: 'go' | 'snap' | 'items' | 'coins' | 'hit' | 'toss' | 'boost' | 'zap' | 'protect' | 'warn' | 'blocked' | 'fx' }
 >;

@@ -16,7 +16,7 @@ import { BOT_FILL, MAX_PLAYERS } from '../config/network';
 import { getTrack, TRACKS } from '../config/tracks';
 import { getVehicle, VEHICLES, type KartStats } from '../config/vehicles';
 import { aiInput, clamp, createKart, emptyKart, KART, progressOf, stepKart, type KartState } from '../game/kart';
-import { BARRIER_AT, coinPositions, itemBoxPositions, padLane, Track, type BoxSpot } from '../game/track';
+import { BARRIER_AT, coinPositions, itemBoxPositions, padLane, Track, WORKS, worksLane, worksPositions, type BoxSpot, type Works } from '../game/track';
 import type { Link } from './link';
 import {
   FLAG_BOOST,
@@ -28,6 +28,7 @@ import {
   FLAG_ZAPPED,
   type ClientMsg,
   type GridSlot,
+  type HitCause,
   type HostMsg,
   type ItemSlot,
   type PlayerInfo,
@@ -50,6 +51,10 @@ const KART_HIT_RADIUS = 1.9;
 /** Distancia a la que un kart protegido embiste a otro (un poco más que el contacto entre los dos). */
 const RAM_RADIUS = KART.radius * 2 + 0.6;
 const IMMUNE_MS = 1500;
+/** Cuánto tarda la moneda en saltar y caer sobre el kart: al caer se suman las monedas. */
+const COIN_TOSS_MS = 850;
+/** Cuánto tarda en volver a pararse una valla de obra tumbada. */
+const WORKS_RESPAWN_MS = 7000;
 
 /** Tope (ms) para adelantar la posición de un jugador cuando su último reporte se atrasó. */
 const STATE_AHEAD_MAX = 250;
@@ -97,6 +102,8 @@ interface Slot {
   /** Hasta cuándo anda lento por el rayo. */
   zapUntil: number;
   immuneUntil: number;
+  /** Monedas que vienen en el aire (poder de las monedas): cuándo caen y cuántas son. */
+  coinDue: { at: number; n: number } | null;
   /** ms desde el inicio de la carrera en que terminó, según el reloj del anfitrión. */
   finishedAt: number | null;
   ai: { lane: number; phase: number; stats: KartStats; nextUse: number } | null;
@@ -133,6 +140,8 @@ interface Hazard {
   id: number;
   x: number;
   z: number;
+  /** Muestra de la pista en la que quedó (dice si está en el puente o en el túnel). */
+  idx: number;
   owner: string;
   born: number;
 }
@@ -163,7 +172,9 @@ export class HostRoom {
   private projectiles: Projectile[] = [];
   private hazards: Hazard[] = [];
   private boxes: Box[] = [];
-  private coins: { x: number; z: number; activeAt: number }[] = [];
+  private coins: { x: number; z: number; idx: number; activeAt: number }[] = [];
+  /** Vallas de obra: `downUntil` dice hasta cuándo está tumbada cada una. */
+  private works: (Works & { downUntil: number })[] = [];
   private ranking: string[] = [];
   private nextId = 1;
   private raceStart = 0;
@@ -242,6 +253,7 @@ export class HostRoom {
       protectedUntil: 0,
       zapUntil: 0,
       immuneUntil: 0,
+      coinDue: null,
       finishedAt: null,
       ai: null,
     };
@@ -367,11 +379,10 @@ export class HostRoom {
 
     // Parrilla en orden aleatorio, de a dos por fila, detrás de la línea.
     const racers = [...this.slots.values()].sort(() => Math.random() - 0.5);
-    const L = track.length;
     const grid: GridSlot[] = racers.map((s, i) => {
       const row = Math.floor(i / 2);
       const col = i % 2;
-      const sGrid = L - 6 - row * 6 - col * 2.5;
+      const sGrid = track.wrap(track.startS - 6 - row * 6 - col * 2.5);
       const lat = col === 0 ? -3.5 : 3.5;
       s.k = createKart(track, sGrid, lat);
       s.stateTs = -1;
@@ -383,6 +394,7 @@ export class HostRoom {
       s.zapUntil = 0;
       s.finishedAt = null;
       s.immuneUntil = 0;
+      s.coinDue = null;
       s.flags = 0;
       return { ...this.info(s), s: sGrid, lat };
     });
@@ -391,6 +403,7 @@ export class HostRoom {
     this.hazards = [];
     this.boxes = itemBoxPositions(track).map((p) => ({ ...p, activeAt: 0 }));
     this.coins = coinPositions(track).map((p) => ({ ...p, activeAt: 0 }));
+    this.works = worksPositions(track).map((p) => ({ ...p, downUntil: 0 }));
     this.ranking = racers.map((s) => s.id);
     this.endDeadline = 0;
     this.phase = 'countdown';
@@ -445,10 +458,15 @@ export class HostRoom {
     const laps = track.def.laps;
 
     const karts = this.racers().map((s) => s.k);
+    const down = new Set<number>();
+    this.works.forEach((w, i) => {
+      if (w.downUntil > now) down.add(i);
+    });
     for (const s of this.slots.values()) {
       if (!s.isBot || !s.inRace || !s.ai) continue;
       // Los bots esquivan las flechas rojas y aprovechan las verdes que les quedan cerca.
-      const lane = padLane(track, s.k.s, s.ai.lane + Math.sin(now / 1700 + s.ai.phase) * 2);
+      // ...y le sacan el cuerpo a las vallas de obra que estén paradas.
+      const lane = worksLane(track, this.works, s.k.s, padLane(track, s.k.s, s.ai.lane + Math.sin(now / 1700 + s.ai.phase) * 2), down);
       const input = aiInput(s.k, track, lane);
       if (s.k.finished) input.throttle = Math.min(input.throttle, 0.6);
       s.k.invincible = now < s.protectedUntil;
@@ -467,6 +485,7 @@ export class HostRoom {
     this.ramProtected(now);
     this.updateBoxes(now);
     this.updateCoins(now);
+    this.updateWorks(now);
     this.updateProjectiles(dt, now);
     this.updateHazards(now);
 
@@ -483,7 +502,7 @@ export class HostRoom {
 
   private computeRanking(): void {
     if (!this.track) return;
-    const L = this.track.length;
+    const track = this.track;
     const racers = this.racers();
     racers.sort((a, b) => {
       if (a.finishedAt !== null || b.finishedAt !== null) {
@@ -491,7 +510,7 @@ export class HostRoom {
         if (b.finishedAt === null) return -1;
         return a.finishedAt - b.finishedAt;
       }
-      return progressOf(b.k, L) - progressOf(a.k, L);
+      return progressOf(b.k, track) - progressOf(a.k, track);
     });
     this.ranking = racers.map((s) => s.id);
   }
@@ -523,7 +542,7 @@ export class HostRoom {
         if (s.finishedAt !== null || s.items.length >= MAX_SLOTS) continue;
         const dx = s.k.x - box.x;
         const dz = s.k.z - box.z;
-        if (dx * dx + dz * dz > BOX_RADIUS * BOX_RADIUS) continue;
+        if (dx * dx + dz * dz > BOX_RADIUS * BOX_RADIUS || !this.level(s.k.idx, box.idx)) continue;
         box.activeAt = now + BOX_RESPAWN_MS;
         // Una caja doble llena los dos espacios (si están libres).
         const count = Math.min(box.double ? 2 : 1, MAX_SLOTS - s.items.length);
@@ -554,13 +573,20 @@ export class HostRoom {
 
   private updateCoins(now: number): void {
     const racers = this.racers();
+    // Monedas del poder: se suman cuando la moneda que saltó cae sobre el kart.
+    for (const s of racers) {
+      if (!s.coinDue || now < s.coinDue.at) continue;
+      const n = s.coinDue.n;
+      s.coinDue = null;
+      this.setCoins(s, s.coins + n);
+    }
     for (const coin of this.coins) {
       if (coin.activeAt > now) continue;
       for (const s of racers) {
         if (s.finishedAt !== null || s.coins >= MAX_COINS) continue;
         const dx = s.k.x - coin.x;
         const dz = s.k.z - coin.z;
-        if (dx * dx + dz * dz > COIN_RADIUS * COIN_RADIUS) continue;
+        if (dx * dx + dz * dz > COIN_RADIUS * COIN_RADIUS || !this.level(s.k.idx, coin.idx)) continue;
         coin.activeAt = now + COIN_RESPAWN_MS;
         this.setCoins(s, s.coins + COINS_FROM_TRACK);
         break;
@@ -582,10 +608,8 @@ export class HostRoom {
         if (s === p || now < s.protectedUntil) continue;
         const dx = s.k.x - p.k.x;
         const dz = s.k.z - p.k.z;
-        if (dx * dx + dz * dz > RAM_RADIUS * RAM_RADIUS) continue;
-        if (this.applyHit(s, now)) {
-          this.broadcast({ t: 'fx', kind: 'block', x: r2((s.k.x + p.k.x) / 2), z: r2((s.k.z + p.k.z) / 2) }, true);
-        }
+        if (dx * dx + dz * dz > RAM_RADIUS * RAM_RADIUS || !this.level(s.k.idx, p.k.idx)) continue;
+        this.applyHit(s, now, 'ram', p.id);
       }
     }
   }
@@ -593,7 +617,7 @@ export class HostRoom {
   // ---------------------------------------------------------------- rayo
 
   /**
-   * Rayo: a todos los demás les quita los poderes guardados y los deja andando lento un rato.
+   * Rayo: a todos los demás les quita los poderes guardados y 3 monedas, y los deja andando lento un rato.
    * No afecta a quien esté protegido por el chontaduro.
    */
   private strikeAll(owner: Slot, now: number): void {
@@ -602,13 +626,15 @@ export class HostRoom {
       s.items = [];
       s.holding = false;
       s.zapUntil = now + ZAP_SECONDS * 1000;
+      // También cuesta monedas, igual que un golpe.
+      this.setCoins(s, s.coins - COINS_LOST_ON_HIT);
       if (s.isBot) {
         s.k.slowT = ZAP_SECONDS;
       } else {
         this.sendItems(s);
         this.send(s, { t: 'zap', dur: ZAP_SECONDS });
       }
-      this.broadcast({ t: 'fx', kind: 'bolt', x: r2(s.k.x), z: r2(s.k.z) }, true);
+      this.broadcast({ t: 'fx', kind: 'bolt', x: r2(s.k.x), z: r2(s.k.z), i: s.k.idx }, true);
     }
   }
 
@@ -626,7 +652,7 @@ export class HostRoom {
         else this.send(slot, { t: 'boost', dur: 1.3 });
         break;
       case 'oil':
-        this.hazards.push({ id: this.nextId++, x: k.x - fx * 3.2, z: k.z - fz * 3.2, owner: slot.id, born: now });
+        this.hazards.push({ id: this.nextId++, x: k.x - fx * 3.2, z: k.z - fz * 3.2, idx: k.idx, owner: slot.id, born: now });
         break;
       case 'tire':
       case 'tire3':
@@ -649,7 +675,9 @@ export class HostRoom {
         else this.send(slot, { t: 'protect', dur: PROTECT_SECONDS });
         break;
       case 'coin':
-        this.setCoins(slot, slot.coins + COINS_FROM_ITEM);
+        // La moneda salta sobre el kart (lo ven todos) y las monedas se suman cuando cae.
+        slot.coinDue = { at: now + COIN_TOSS_MS, n: (slot.coinDue?.n ?? 0) + COINS_FROM_ITEM };
+        this.broadcast({ t: 'toss', id: slot.id }, true);
         break;
     }
     current.charges--;
@@ -720,13 +748,17 @@ export class HostRoom {
       if (tgt && !tgt.isBot) this.send(tgt, { t: 'warn', kind: 'homing', id: p.id });
     }
     if (kind === 'leader' && this.track) {
-      p.prog = progressOf(k, this.track.length) + 3;
+      p.prog = progressOf(k, this.track) + 3;
       p.target = this.leaderTarget(slot.id);
     }
     this.projectiles.push(p);
   }
 
-  private applyHit(slot: Slot, now: number, force = false): boolean {
+  /**
+   * Golpea a un corredor. `by` dice con qué y `from` quién fue: al golpeado se le avisa,
+   * y todos ven el golpe (la llanta rebota, salpica el aceite...).
+   */
+  private applyHit(slot: Slot, now: number, by: HitCause, from?: string, force = false): boolean {
     if (!slot.inRace || slot.finishedAt !== null) return false;
     // Protegido por el chontaduro: ningún poder lo afecta, ni siquiera la llanta dorada.
     if (now < slot.protectedUntil) return false;
@@ -738,9 +770,28 @@ export class HostRoom {
       slot.k.speed *= 0.25;
       slot.k.drift = 0;
     } else {
-      this.send(slot, { t: 'hit' });
+      this.send(slot, { t: 'hit', by, from: from !== undefined && from !== slot.id ? from : undefined });
     }
+    this.broadcast({ t: 'fx', kind: 'hit', x: r2(slot.k.x), z: r2(slot.k.z), i: slot.k.idx, by }, true);
     return true;
+  }
+
+  /** Vallas de obra: el que las toca queda golpeado y la valla se cae un rato. El protegido las tumba sin frenarse. */
+  private updateWorks(now: number): void {
+    const racers = this.racers();
+    for (const w of this.works) {
+      if (w.downUntil > now) continue;
+      for (const s of racers) {
+        if (s.finishedAt !== null || !this.level(s.k.idx, w.idx)) continue;
+        const dx = s.k.x - w.x;
+        const dz = s.k.z - w.z;
+        if (dx * dx + dz * dz > WORKS.radius * WORKS.radius) continue;
+        w.downUntil = now + WORKS_RESPAWN_MS;
+        if (now >= s.protectedUntil) this.applyHit(s, now, 'works');
+        else this.broadcast({ t: 'fx', kind: 'block', x: r2(w.x), z: r2(w.z), i: w.idx }, true);
+        break;
+      }
+    }
   }
 
   private updateProjectiles(dt: number, now: number): void {
@@ -767,7 +818,8 @@ export class HostRoom {
         const dist = Math.hypot(tgt.k.x - p.x, tgt.k.z - p.z);
         let ax: number;
         let az: number;
-        if (dist < 28) {
+        // De cerca va directo al objetivo... si están al mismo nivel: al que va por el puente no se le llega desde el túnel.
+        if (dist < 28 && track.sameLevel(near.idx, tgt.k.idx)) {
           ax = tgt.k.x - p.x;
           az = tgt.k.z - p.z;
         } else {
@@ -793,17 +845,24 @@ export class HostRoom {
     const near = track.nearest(p.x, p.z, p.idx);
     p.idx = near.idx;
 
-    // No rebota: si se sale de la pista, salta la barrera, sigue derecho y se pierde.
+    // En el puente y en el túnel hay pared: ahí la llanta se deshace contra ella.
+    const wall = track.wall[near.idx];
+    if (wall < BARRIER_AT - 0.5 && Math.abs(near.lat) > track.halfWidth + wall - 0.5) {
+      this.broadcast({ t: 'fx', kind: 'block', x: r2(p.x), z: r2(p.z), i: near.idx }, true);
+      return false;
+    }
+    // En el resto de la pista no rebota: si se sale, salta la barrera, sigue derecho y se pierde.
     if (Math.abs(near.lat) > track.halfWidth + BARRIER_AT - 2) p.offDist += step;
     p.y = p.offDist > 0 && p.offDist < 12 ? Math.sin((p.offDist / 12) * Math.PI) * 1.4 : 0;
 
     if (p.y < 0.6) {
       for (const s of racers) {
         if (s.id === p.owner && age < 600) continue;
+        if (!track.sameLevel(p.idx, s.k.idx)) continue;
         if ((s.k.x - p.x) ** 2 + (s.k.z - p.z) ** 2 < KART_HIT_RADIUS * KART_HIT_RADIUS) {
           // Contra un kart protegido la llanta se deshace; una llanta sostenida como escudo también la detiene.
-          if (now < s.protectedUntil || this.tryBlock(s)) this.broadcast({ t: 'fx', kind: 'block', x: r2(p.x), z: r2(p.z) }, true);
-          else this.applyHit(s, now);
+          if (now < s.protectedUntil || this.tryBlock(s)) this.broadcast({ t: 'fx', kind: 'block', x: r2(p.x), z: r2(p.z), i: p.idx }, true);
+          else this.applyHit(s, now, p.kind === 'homing' ? 'homing' : 'tire', p.owner);
           return false;
         }
       }
@@ -817,13 +876,14 @@ export class HostRoom {
    * se eleva, le da dos vueltas alrededor, le cae encima y suelta una onda expansiva.
    */
   private stepLeader(p: Projectile, dt: number, now: number, track: Track, racers: Slot[]): boolean {
-    const L = track.length;
     const age = now - p.born;
 
     if (p.phase === 'travel') {
       p.target = this.leaderTarget(p.owner);
       const tgt = p.target ? this.slots.get(p.target) : undefined;
-      const gap = tgt ? progressOf(tgt.k, L) - p.prog : Infinity;
+      const gap = tgt ? progressOf(tgt.k, track) - p.prog : Infinity;
+      // En un recorrido abierto, si llega al final de la calle sin alcanzar a nadie, se pierde.
+      if (track.open && (p.prog >= track.length - 2 || p.prog <= 2)) return false;
       // Normalmente el líder va adelante; si quedó atrás de quien la lanzó, la llanta se devuelve.
       if (tgt && p.dist === 0) p.dir = gap >= 0 ? 1 : -1;
       const step = PROJECTILE_SPEED.leader * dt;
@@ -835,18 +895,19 @@ export class HostRoom {
       p.x = pt.x + pt.nx * p.lat;
       p.z = pt.z + pt.nz * p.lat;
       p.y = 0;
+      p.idx = track.indexAt(p.prog);
 
       for (const s of racers) {
-        if (s.id === p.owner || s.id === p.target || p.hits.has(s.id)) continue;
+        if (s.id === p.owner || s.id === p.target || p.hits.has(s.id) || !track.sameLevel(p.idx, s.k.idx)) continue;
         if ((s.k.x - p.x) ** 2 + (s.k.z - p.z) ** 2 < 2.3 * 2.3) {
           p.hits.add(s.id);
-          this.applyHit(s, now);
+          this.applyHit(s, now, 'leader', p.owner);
         }
       }
 
       if (!tgt) return age < 15000;
       const dist = Math.hypot(tgt.k.x - p.x, tgt.k.z - p.z);
-      if (Math.abs(gap) < LEADER_ORBIT_GAP || dist < LEADER_ORBIT_GAP) {
+      if (Math.abs(gap) < LEADER_ORBIT_GAP || (dist < LEADER_ORBIT_GAP && track.sameLevel(p.idx, tgt.k.idx))) {
         p.phase = 'orbit';
         p.phaseT = 0;
         p.angle = Math.atan2(p.x - tgt.k.x, p.z - tgt.k.z);
@@ -860,6 +921,7 @@ export class HostRoom {
     const tgt = p.target ? this.slots.get(p.target) : undefined;
     if (!tgt || !tgt.inRace || tgt.finishedAt !== null) return false;
     p.phaseT += dt;
+    p.idx = tgt.k.idx;
 
     if (p.phase === 'orbit') {
       const f = Math.min(1, p.phaseT / LEADER_ORBIT_TIME);
@@ -886,15 +948,20 @@ export class HostRoom {
       // Impacto: le pega al líder sí o sí, y la onda expansiva golpea a los que estén cerca.
       const cx = tgt.k.x;
       const cz = tgt.k.z;
-      this.applyHit(tgt, now, true);
+      this.applyHit(tgt, now, 'leader', p.owner, true);
       for (const s of racers) {
-        if (s === tgt) continue;
-        if ((s.k.x - cx) ** 2 + (s.k.z - cz) ** 2 < BLAST_RADIUS * BLAST_RADIUS) this.applyHit(s, now);
+        if (s === tgt || !track.sameLevel(s.k.idx, tgt.k.idx)) continue;
+        if ((s.k.x - cx) ** 2 + (s.k.z - cz) ** 2 < BLAST_RADIUS * BLAST_RADIUS) this.applyHit(s, now, 'blast', p.owner);
       }
-      this.broadcast({ t: 'fx', kind: 'blast', x: r2(cx), z: r2(cz) }, true);
+      this.broadcast({ t: 'fx', kind: 'blast', x: r2(cx), z: r2(cz), i: tgt.k.idx }, true);
       return false;
     }
     return true;
+  }
+
+  /** Dice si dos muestras de la pista están al mismo nivel (ver Track.sameLevel). */
+  private level(a: number, b: number): boolean {
+    return !this.track || this.track.sameLevel(a, b);
   }
 
   private updateHazards(now: number): void {
@@ -903,8 +970,9 @@ export class HostRoom {
       if (now - hz.born > 30000) return false;
       for (const s of racers) {
         if (s.id === hz.owner && now - hz.born < 1200) continue;
+        if (!this.level(s.k.idx, hz.idx)) continue;
         if ((s.k.x - hz.x) ** 2 + (s.k.z - hz.z) ** 2 < KART_HIT_RADIUS * KART_HIT_RADIUS) {
-          this.applyHit(s, now);
+          this.applyHit(s, now, 'oil', hz.owner);
           return false;
         }
       }
@@ -932,10 +1000,11 @@ export class HostRoom {
       r2(s.k.h),
       (s.flags & mask) | (s.holding ? FLAG_HOLD : 0) | (now < s.protectedUntil ? FLAG_PROTECTED : 0) | (now < s.zapUntil ? FLAG_ZAPPED : 0),
       r2(s.k.speed),
+      s.k.idx,
       ];
     });
-    const p: SnapProj[] = this.projectiles.map((pr) => [pr.id, PROJECTILE_KIND_ID[pr.kind], r2(pr.x), r2(pr.z), r2(pr.y)]);
-    const o: SnapHazard[] = this.hazards.map((hz) => [hz.id, r2(hz.x), r2(hz.z)]);
+    const p: SnapProj[] = this.projectiles.map((pr) => [pr.id, PROJECTILE_KIND_ID[pr.kind], r2(pr.x), r2(pr.z), r2(pr.y), pr.idx]);
+    const o: SnapHazard[] = this.hazards.map((hz) => [hz.id, r2(hz.x), r2(hz.z), hz.idx]);
     const b: number[] = [];
     this.boxes.forEach((box, i) => {
       if (box.activeAt > now) b.push(i);
@@ -944,6 +1013,10 @@ export class HostRoom {
     this.coins.forEach((coin, i) => {
       if (coin.activeAt > now) c.push(i);
     });
-    this.broadcast({ t: 'snap', ts: Math.round(now), k, p, o, b, c, r: this.ranking }, true);
+    const w: number[] = [];
+    this.works.forEach((wk, i) => {
+      if (wk.downUntil > now) w.push(i);
+    });
+    this.broadcast({ t: 'snap', ts: Math.round(now), k, p, o, b, c, w, r: this.ranking }, true);
   }
 }

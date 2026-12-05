@@ -26,7 +26,8 @@
     "dev": "vite --host",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "audio": "node scripts/generate-audio.mjs"
   },
   "dependencies": {
     "@babylonjs/core": "^9.38.1",

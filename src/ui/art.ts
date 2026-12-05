@@ -129,6 +129,12 @@ export function cityArt(id: string): string {
       <rect x="32" y="21" width="8" height="7" rx="1.5" fill="#fff"/><rect x="72" y="16.5" width="8" height="7" rx="1.5" fill="#fff"/>
       <path d="M55 64V32l5-16 5 16v32Z" fill="rgba(255,255,255,.88)"/>
       <g fill="rgba(255,255,255,.7)"><rect x="40" y="46" width="10" height="18"/><rect x="70" y="42" width="11" height="22"/></g>`,
+    cali: `
+      <path d="M0 64V34L20 20l22 14 20-8 22-14 18 12 18 14v26Z" fill="rgba(255,255,255,.3)"/>
+      <g stroke="#fff" stroke-width="1.6" stroke-linecap="round" fill="none"><path d="M20 20V10M17 13.5h6M13.5 23v-7M11.5 18.5h4M26.5 23v-7M24.5 18.5h4"/></g>
+      <path d="M84 12V3M79 6h10" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/>
+      <rect x="56" y="30" width="8" height="34" fill="rgba(255,255,255,.88)"/><path d="M60 30V21" stroke="#fff" stroke-width="1.4"/>
+      <g stroke="#fff" stroke-width="1.8" fill="none" stroke-linecap="round"><path d="M102 64V40M102 40c-5-3-9-1-11 2M102 40c5-3 9-1 11 2M102 40c-2-5-7-6-10-5M102 40c2-5 7-6 10-5"/><path d="M38 64V46M38 46c-4-2.5-7-1-9 1.5M38 46c4-2.5 7-1 9 1.5M38 46c-2-4-6-5-8-4M38 46c2-4 6-5 8-4"/></g>`,
   };
   return `<svg class="city-art" viewBox="0 0 120 64" preserveAspectRatio="xMidYMax slice" aria-hidden="true">${art[id] ?? ''}</svg>`;
 }

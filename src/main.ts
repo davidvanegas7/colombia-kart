@@ -2,6 +2,7 @@ import './style.css';
 import { Engine } from '@babylonjs/core';
 import QRCode from 'qrcode';
 import { track } from './analytics';
+import { sound } from './audio/sound';
 import { Session } from './app/session';
 import { Stage } from './app/stage';
 import { CHARACTERS } from './config/characters';
@@ -10,6 +11,7 @@ import { VEHICLES } from './config/vehicles';
 import { HostRoom } from './net/host-room';
 import { createLocalPair, linkFromConnection } from './net/link';
 import { describePeerError, joinHost, openHostPeer } from './net/peer';
+import { roomCode, roomIdFromCode } from './net/room-code';
 import { renderHome, renderLoading } from './ui/screens';
 
 const canvas = document.getElementById('game') as HTMLCanvasElement;
@@ -21,6 +23,13 @@ engine.setHardwareScalingLevel(1 / Math.min(window.devicePixelRatio || 1, 1.5));
 window.addEventListener('resize', () => engine.resize());
 
 const stage = new Stage(engine);
+
+// Botón de sonido de los menús (en la carrera hay otro junto al reloj).
+const soundBtn = document.createElement('button');
+soundBtn.type = 'button';
+soundBtn.className = 'sound-toggle';
+document.body.appendChild(soundBtn);
+sound.bindToggle(soundBtn);
 /** Pista que se ve de fondo en la portada: una distinta en cada visita. */
 const HOME_TRACK = TRACKS[Math.floor(Math.random() * TRACKS.length)].id;
 
@@ -57,7 +66,9 @@ function savePrefs(prefs: Prefs): void {
 // ------------------------------------------------------------------ flujo
 
 let session: Session | null = null;
-const joinId = new URLSearchParams(location.search).get('sala');
+const linkRoom = new URLSearchParams(location.search).get('sala');
+/** Sala del enlace de invitación, si se entró por uno. */
+const joinId = linkRoom ? (roomIdFromCode(linkRoom) ?? linkRoom) : null;
 
 function inviteUrlFor(roomId: string): string {
   const u = new URL(location.href);
@@ -71,7 +82,8 @@ function qrFor(url: string): Promise<string> {
   return QRCode.toDataURL(url, { margin: 1, width: 400, color: { dark: '#0b1f4d', light: '#ffffff' } });
 }
 
-function goHome(error?: string): void {
+/** Vuelve a la portada. Con `retryCode`, abre de una vez la ventana del código que falló. */
+function goHome(error?: string, retryCode?: string): void {
   session?.dispose();
   session = null;
   document.body.classList.remove('racing');
@@ -82,8 +94,9 @@ function goHome(error?: string): void {
     ...prefs,
     joinId,
     error,
+    retryCode,
     onCreate: (name, charId, kartId) => void createRoom({ name, charId, kartId }),
-    onJoin: (name, charId, kartId) => joinId && void joinRoom(joinId, { name, charId, kartId }),
+    onJoin: (name, charId, kartId, roomId, via) => void joinRoom(roomId, { name, charId, kartId }, via),
     onSelect: (charId, kartId) => stage.setHero(charId, kartId),
   });
 }
@@ -115,7 +128,7 @@ async function createRoom(prefs: Prefs): Promise<void> {
 
     const inviteUrl = inviteUrlFor(peer.id);
     const qrDataUrl = await qrFor(inviteUrl);
-    session = new Session({ stage, ui, link: clientSide, peer, room, inviteUrl, qrDataUrl, onExit: goHome });
+    session = new Session({ stage, ui, link: clientSide, peer, room, roomCode: roomCode(peer.id), inviteUrl, qrDataUrl, onExit: goHome });
     if (import.meta.env.DEV) (window as unknown as { __ckRoom?: HostRoom }).__ckRoom = room;
     clientSide.send({ t: 'hello', ...prefs });
     track('room_created');
@@ -125,20 +138,21 @@ async function createRoom(prefs: Prefs): Promise<void> {
   }
 }
 
-async function joinRoom(roomId: string, prefs: Prefs): Promise<void> {
+/** Entra a una sala ajena: `via` dice si llegó por el enlace de invitación o escribiendo el código. */
+async function joinRoom(roomId: string, prefs: Prefs, via: 'link' | 'code'): Promise<void> {
   savePrefs(prefs);
-  renderLoading(ui, 'Conectando a la sala…');
+  renderLoading(ui, `Conectando a la sala ${roomCode(roomId)}…`);
   try {
     const { peer, conn } = await joinHost(roomId);
     const link = linkFromConnection(conn);
     const inviteUrl = inviteUrlFor(roomId);
     const qrDataUrl = await qrFor(inviteUrl);
-    session = new Session({ stage, ui, link, peer, room: null, inviteUrl, qrDataUrl, onExit: goHome });
+    session = new Session({ stage, ui, link, peer, room: null, roomCode: roomCode(roomId), inviteUrl, qrDataUrl, onExit: goHome });
     link.send({ t: 'hello', ...prefs });
-    track('room_joined');
+    track('room_joined', { via });
   } catch (err) {
     console.error(err);
-    goHome(describePeerError(err));
+    goHome(describePeerError(err), via === 'code' ? roomCode(roomId) : undefined);
   }
 }
 
@@ -147,6 +161,7 @@ window.addEventListener('beforeunload', () => session?.dispose());
 if (import.meta.env.DEV) {
   // Solo en desarrollo: acceso desde la consola para probar.
   (window as unknown as { __ckStage?: Stage }).__ckStage = stage;
+  (window as unknown as { __ckSound?: typeof sound }).__ckSound = sound;
 }
 
 goHome();

@@ -9,25 +9,30 @@ export function pine(k: Kit, x: number, z: number, s = 1, color = '#2f6b3a'): vo
   k.shadeRound(x, z, 2.2 * s, 4.5 * s);
 }
 
-export function roundTree(k: Kit, x: number, z: number, s: number, canopy: string): void {
+/** @param seg qué tan redonda se dibuja la copa (menos = más liviana para el celular) */
+export function roundTree(k: Kit, x: number, z: number, s: number, canopy: string, seg = 6): void {
   k.at(x, z, k.rnd() * 6.28);
   k.cyl('#6b4a2f', 0.45 * s, 0.65 * s, 3.6 * s, 0, 1.6 * s, 0, { tess: 6 });
-  k.sph(canopy, 4.8 * s, 0, 5.0 * s, 0, { sy: 0.82 });
-  k.sph(canopy, 3.2 * s, 1.3 * s, 5.9 * s, 0.5 * s);
-  k.sph(canopy, 2.8 * s, -1.2 * s, 5.5 * s, -0.7 * s);
+  k.sph(canopy, 4.8 * s, 0, 5.0 * s, 0, { sy: 0.82, seg });
+  k.sph(canopy, 3.2 * s, 1.3 * s, 5.9 * s, 0.5 * s, { seg });
+  k.sph(canopy, 2.8 * s, -1.2 * s, 5.5 * s, -0.7 * s, { seg });
   k.done();
   k.shadeRound(x, z, 2.6 * s, 5 * s);
 }
 
-export function palm(k: Kit, x: number, z: number, s = 1): void {
+/** @param coconuts con cocos (se pueden quitar donde hay muchas palmas, para aligerar) */
+export function palm(k: Kit, x: number, z: number, s = 1, coconuts = true): void {
   k.at(x, z, k.rnd() * 6.28);
   k.cyl('#9a7b52', 0.34 * s, 0.56 * s, 8.6 * s, 0, 4.1 * s, 0, { tess: 6, rz: 0.05 });
   for (let i = 0; i < 7; i++) {
     const a = (i / 7) * Math.PI * 2;
     k.cone('#2f8f4e', 1.2 * s, 4.4 * s, Math.sin(a) * 1.7 * s, 8.0 * s, Math.cos(a) * 1.7 * s, { tess: 4, rx: 1.95, ry: a, sz: 0.35 });
   }
-  k.sph('#5a3d24', 0.6 * s, 0.3 * s, 7.9 * s, 0.1 * s);
-  k.sph('#5a3d24', 0.6 * s, -0.25 * s, 7.85 * s, -0.2 * s);
+  if (coconuts) {
+    // Los cocos son tan pequeños que no hace falta dibujarlos redondos.
+    k.sph('#5a3d24', 0.6 * s, 0.3 * s, 7.9 * s, 0.1 * s, { seg: 2 });
+    k.sph('#5a3d24', 0.6 * s, -0.25 * s, 7.85 * s, -0.2 * s, { seg: 2 });
+  }
   k.done();
   k.shadeRound(x, z, 2.6 * s, 8 * s);
 }
@@ -103,13 +108,13 @@ export function flagPole(k: Kit, sp: Spot): void {
   k.done();
 }
 
-/** Bus articulado rojo, estacionado paralelo a la pista. */
-export function bus(k: Kit, sp: Spot): void {
+/** Bus articulado, estacionado paralelo a la pista (rojo si no se dice otro color). */
+export function bus(k: Kit, sp: Spot, color = '#d0202e', stripe = '#f2c200'): void {
   k.at(sp.x, sp.z, sp.ry);
   for (const cx of [-4.8, 4.8]) {
-    k.box('#d0202e', 8.6, 2.5, 2.7, cx, 2.0, 0);
+    k.box(color, 8.6, 2.5, 2.7, cx, 2.0, 0);
     k.box('#1f2937', 8.0, 0.95, 2.76, cx, 2.45, 0);
-    k.box('#f2c200', 8.62, 0.22, 2.74, cx, 1.25, 0);
+    k.box(stripe, 8.62, 0.22, 2.74, cx, 1.25, 0);
     for (const wx of [-2.6, 2.6]) {
       for (const wz of [-1.25, 1.25]) k.cyl('#15171c', 1.0, 1.0, 0.35, cx + wx, 0.5, wz, { rx: Math.PI / 2, tess: 10 });
     }

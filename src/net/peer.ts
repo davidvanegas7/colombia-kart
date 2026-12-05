@@ -1,12 +1,6 @@
 import Peer, { type DataConnection, type PeerError } from 'peerjs';
 import { peerOptions } from '../config/network';
-
-function randomRoomId(): string {
-  const chars = 'abcdefghijkmnpqrstuvwxyz23456789';
-  let id = 'ck-';
-  for (let i = 0; i < 6; i++) id += chars[Math.floor(Math.random() * chars.length)];
-  return id;
-}
+import { randomRoomId } from './room-code';
 
 type AnyPeerError = PeerError<string> | Error;
 
@@ -72,7 +66,7 @@ export function joinHost(hostId: string, timeoutMs = 15000): Promise<{ peer: Pee
 export function describePeerError(err: unknown): string {
   switch (errorType(err)) {
     case 'peer-unavailable':
-      return 'No encontramos esa sala. Puede que el anfitrión ya haya salido.';
+      return 'No encontramos esa sala. Revisa el código, o puede que el anfitrión ya haya salido.';
     case 'network':
     case 'server-error':
     case 'socket-error':

@@ -1,9 +1,12 @@
 import {
   Color3,
   Color4,
+  Constants,
   DirectionalLight,
   DynamicTexture,
+  FresnelParameters,
   HemisphericLight,
+  type InstancedMesh,
   Mesh,
   MeshBuilder,
   Scene,
@@ -21,7 +24,8 @@ import { Kit, type SceneryHost } from './kit';
 import { Mats } from './materials';
 import { seededRandom, smooth, valueNoise } from './noise';
 import { buildScenery } from './scenery';
-import { BARRIER_AT, coinPositions, itemBoxPositions, PAD, type Pad, type Track } from './track';
+import type { HitCause } from '../net/protocol';
+import { BARRIER_AT, coinPositions, itemBoxPositions, PAD, WORKS, worksPositions, type Pad, type Track } from './track';
 
 export interface TireView {
   /** Va pegado al suelo (lleva la sombra). */
@@ -45,16 +49,28 @@ export interface KartView {
   shield: Mesh;
   /** Cuánto debe subir la cámara para ver por encima de este vehículo. */
   camLift: number;
-  /** Mallas de la carrocería y el piloto con su material normal, para pintarlas de tricolor al estar protegido. */
+  /** Mallas de la carrocería y el piloto con su material normal, para hacerlas destellar al ser invencible. */
   paint: { mesh: Mesh; base: StandardMaterial }[];
+  /** Radios (ancho, alto, largo) y altura del centro de la burbuja que envuelve al vehículo invencible. */
+  bubble: [number, number, number, number];
+  /** Burbuja y destellos de invencible: se arman la primera vez que hacen falta. */
+  aura: KartAura | null;
   dispose(): void;
+}
+
+interface KartAura {
+  node: TransformNode;
+  bubble: Mesh;
+  stars: InstancedMesh[];
 }
 
 export type ProjectileKind = 'straight' | 'homing' | 'leader';
 export const PROJECTILE_KINDS: ProjectileKind[] = ['straight', 'homing', 'leader'];
 
-/** Colores con los que brilla un vehículo protegido por el chontaduro. */
-const TRICOLOR = ['#fcd116!0.75', '#1d5fd1!0.75', '#ce1126!0.75'];
+/** Colores por los que pasa un vehículo invencible (chontaduro): el arcoíris completo, bien encendido. */
+const RAINBOW = ['#ff2d20', '#ff8a00', '#ffe100', '#22d43a', '#00c8ff', '#2f5bff', '#9a3dff', '#ff38cf'];
+/** Cuántos destellos le dan vueltas a un vehículo invencible. */
+const AURA_STARS = 6;
 const SPARK_COLORS = ['#ffffff!1', '#4fc3ff!1', '#ff8c1a!1'];
 
 interface Rail {
@@ -62,6 +78,8 @@ interface Rail {
   lat: number;
   /** Altura sobre la carretera. */
   y: number;
+  /** Va pegado a la barrera: donde la barrera se acerca a la carretera (puente, túnel), se acerca con ella. */
+  atWall?: boolean;
 }
 
 interface Band {
@@ -98,10 +116,19 @@ export class World implements SceneryHost {
   readonly landmarks: { name: string; s: number }[];
   private readonly boxes: { node: TransformNode; blob: Mesh; baseY: number }[] = [];
   private readonly coins: { mesh: TransformNode; baseY: number }[] = [];
+  /** La moneda de la que salen las demás (para la que salta al usar el poder). */
+  private coinBase: Mesh | null = null;
+  /** Vallas de obra: `fall` va de 0 (parada) a 1 (tumbada). */
+  private readonly works: { node: TransformNode; fall: number; down: boolean }[] = [];
+  private worksLamp: StandardMaterial | null = null;
   private readonly animations: ((dt: number, time: number) => void)[] = [];
   private readonly startLights: Mesh[] = [];
   private oilMat: StandardMaterial | null = null;
   private readonly glow = new WeakMap<KartView, number>();
+  /** Material de las burbujas de invencible: una sola para todos, que va cambiando de color. */
+  private auraMat: StandardMaterial | null = null;
+  private auraStar: Mesh | null = null;
+  private rainbow: StandardMaterial[] | null = null;
   private time = 0;
 
   constructor(engine: AbstractEngine, track: Track) {
@@ -146,6 +173,7 @@ export class World implements SceneryHost {
     this.buildPads();
     this.buildItemBoxes();
     this.buildCoins();
+    this.buildWorks();
 
     const kit = new Kit(scene, track, seededRandom(def.id), this);
     this.buildStart(kit);
@@ -182,6 +210,16 @@ export class World implements SceneryHost {
       c.mesh.rotation.y = t * 3 + i * 0.7;
       c.mesh.position.y = c.baseY + Math.sin(t * 3 + i) * 0.12;
     }
+    // Las vallas de obra caen de golpe y se vuelven a parar despacio; sus luces titilan.
+    for (const w of this.works) {
+      const goal = w.down ? 1 : 0;
+      if (w.fall === goal) continue;
+      w.fall = goal > w.fall ? Math.min(1, w.fall + dt * 7) : Math.max(0, w.fall - dt * 1.6);
+      w.node.rotation.x = w.fall * 1.5;
+    }
+    if (this.worksLamp) this.worksLamp.emissiveColor.set(1, 0.62, 0.05).scaleInPlace(Math.sin(t * 7) > 0 ? 1 : 0.25);
+    // La burbuja de invencible recorre el arcoíris.
+    if (this.auraMat) Color3.HSVtoRGBToRef((t * 300) % 360, 0.7, 1, this.auraMat.emissiveColor);
     // De atrás hacia adelante: un efecto puede quitarse de la lista al terminar.
     for (let i = this.animations.length - 1; i >= 0; i--) this.animations[i](dt, t);
   }
@@ -218,17 +256,103 @@ export class World implements SceneryHost {
   }
 
   /**
-   * Protección del chontaduro: mientras dura, el vehículo y el piloto brillan de amarillo, azul y rojo.
-   * Al terminar vuelven a sus colores.
+   * Invencible (chontaduro): mientras dura, el vehículo y el piloto destellan con todos los colores,
+   * los envuelve una burbuja de energía y les dan vueltas unos destellos. Al terminar vuelven a sus colores.
+   * @param ending se está acabando: la burbuja titila para avisar
    */
-  setProtected(view: KartView, on: boolean): void {
-    // Solo se cambian los materiales cuando toca: al empezar, al rotar los colores y al terminar.
-    const state = on ? Math.floor(this.time * 9) : -1;
-    if (this.glow.get(view) === state || (state === -1 && !this.glow.has(view))) return;
-    this.glow.set(view, state);
-    view.paint.forEach((p, i) => {
-      p.mesh.material = on ? this.mats.get(TRICOLOR[(i + state) % 3]) : p.base;
+  setProtected(view: KartView, on: boolean, ending = false): void {
+    const was = this.glow.get(view) ?? -1;
+    if (!on) {
+      if (was === -1) return;
+      this.glow.set(view, -1);
+      for (const p of view.paint) p.mesh.material = p.base;
+      view.aura?.node.setEnabled(false);
+      return;
+    }
+    const t = this.time;
+    // Los materiales solo se cambian cuando toca rotar los colores, no en cada cuadro.
+    const state = Math.floor(t * 14);
+    if (was !== state) {
+      this.glow.set(view, state);
+      view.paint.forEach((p, i) => {
+        p.mesh.material = this.rainbowMat(i * 3 + state);
+      });
+    }
+    const aura = (view.aura ??= this.buildAura(view));
+    if (was === -1) {
+      aura.node.setEnabled(true);
+      this.sparkle(view.root, view.bubble[3], '#ffffff');
+    }
+    const [rx, ry, rz, cy] = view.bubble;
+    const pulse = 1 + Math.sin(t * 9) * 0.05;
+    aura.bubble.scaling.set(rx * pulse, ry * pulse, rz * pulse);
+    aura.bubble.visibility = ending && Math.sin(t * 26) < 0 ? 0.2 : 1;
+    aura.stars.forEach((star, i) => {
+      const a = t * 4.2 + (i / AURA_STARS) * Math.PI * 2;
+      star.position.set(Math.cos(a) * rx * 1.08, cy + Math.sin(t * 3.1 + i * 2.1) * ry * 0.6, Math.sin(a) * rz * 1.08);
+      star.rotation.y = t * 9 + i;
+      const size = 0.75 + 0.55 * Math.abs(Math.sin(t * 8 + i * 1.7));
+      star.scaling.set(size, size * 2, size);
     });
+  }
+
+  /** Colores del destello de invencible. Brillan casi sin depender de la luz, para que salgan puros y no lavados. */
+  private rainbowMat(i: number): StandardMaterial {
+    this.rainbow ??= RAINBOW.map((c, n) => {
+      const m = new StandardMaterial(`rainbow${n}`, this.scene);
+      const color = hex(c);
+      m.diffuseColor = color.scale(0.3);
+      m.emissiveColor = color.scale(0.82);
+      m.specularColor = Color3.Black();
+      return m;
+    });
+    return this.rainbow[i % this.rainbow.length];
+  }
+
+  /** Burbuja de energía y destellos que rodean a un vehículo invencible. */
+  private buildAura(view: KartView): KartAura {
+    const scene = this.scene;
+    if (!this.auraMat) {
+      // Solo se ve el borde, que brilla; por el centro se sigue viendo el vehículo y la pista.
+      const m = new StandardMaterial('aura', scene);
+      m.diffuseColor = Color3.Black();
+      m.specularColor = Color3.Black();
+      m.emissiveColor = Color3.White();
+      m.disableLighting = true;
+      m.alpha = 0.03;
+      m.alphaMode = Constants.ALPHA_ADD;
+      m.disableDepthWrite = true;
+      m.fogEnabled = false;
+      const rim = new FresnelParameters();
+      rim.leftColor = Color3.White();
+      rim.rightColor = Color3.Black();
+      rim.bias = 0.02;
+      rim.power = 0.55;
+      m.opacityFresnelParameters = rim;
+      this.auraMat = m;
+    }
+    if (!this.auraStar) {
+      const star = MeshBuilder.CreatePolyhedron('auraStar', { type: 1, size: 0.17 }, scene);
+      star.material = this.mats.get('#fff7c2!1');
+      star.isPickable = false;
+      star.isVisible = false;
+      this.auraStar = star;
+    }
+    const node = new TransformNode('aura', scene);
+    node.parent = view.root;
+    const bubble = MeshBuilder.CreateSphere('auraBubble', { diameter: 2, segments: 14 }, scene);
+    bubble.material = this.auraMat;
+    bubble.isPickable = false;
+    bubble.parent = node;
+    bubble.position.y = view.bubble[3];
+    const stars: InstancedMesh[] = [];
+    for (let i = 0; i < AURA_STARS; i++) {
+      const star = this.auraStar.createInstance('auraStar');
+      star.isPickable = false;
+      star.parent = node;
+      stars.push(star);
+    }
+    return { node, bubble, stars };
   }
 
   /** Semáforo de salida: `red` luces rojas encendidas, o todas en verde. */
@@ -280,11 +404,12 @@ export class World implements SceneryHost {
     const pal = t.def.palette;
     const sea = t.def.terrain.sea;
     const M = 480;
-    const N = 150;
     const x0 = t.bounds.minX - M;
     const x1 = t.bounds.maxX + M;
     const z0 = t.bounds.minZ - M;
     const z1 = t.bounds.maxZ + M;
+    // Cuadros de unas 8 unidades. Un recorrido largo ocupa más mapa y necesita más cuadros.
+    const N = Math.max(150, Math.min(230, Math.round(Math.max(x1 - x0, z1 - z0) / 8.3)));
 
     const cA = hex(pal.groundA);
     const cB = hex(pal.groundB);
@@ -297,30 +422,50 @@ export class World implements SceneryHost {
     const colors: number[] = [];
     const uvs: number[] = [];
     const indices: number[] = [];
-    for (let iz = 0; iz <= N; iz++) {
-      for (let ix = 0; ix <= N; ix++) {
-        const x = x0 + ((x1 - x0) * ix) / N;
-        const z = z0 + ((z1 - z0) * iz) / N;
-        const y = t.groundAt(x, z);
-        const rel = t.lastHeight - t.lastRoad;
-        positions.push(x, y, z);
-        uvs.push(x / 14, z / 14);
+    /** Agrega un punto del terreno con su altura y su color. Devuelve su índice. */
+    const vertex = (x: number, z: number): number => {
+      const y = t.groundAt(x, z);
+      const rel = t.lastHeight - t.lastRoad;
+      positions.push(x, y, z);
+      uvs.push(x / 14, z / 14);
 
-        const n1 = valueNoise(x * 0.045, z * 0.045, 3);
-        const n2 = valueNoise(x * 0.19, z * 0.19, 9);
-        let c = Color3.Lerp(cA, cB, n1).scale(0.9 + 0.2 * n2);
-        c = Color3.Lerp(c, cSlope.scale(0.9 + 0.2 * n2), smooth((rel - 5) / (pal.peakAt * 0.4)));
-        c = Color3.Lerp(c, cPeak.scale(0.92 + 0.16 * n1), smooth((rel - pal.peakAt * 0.55) / (pal.peakAt * 0.45)));
-        if (sea) {
-          const above = y - sea.level;
-          if (above < 1.8) c = Color3.Lerp(cSand, c, smooth((above - 0.5) / 1.3));
-          if (above < 0) c = Color3.Lerp(c, cDeep, smooth(-above / 3));
-        }
-        colors.push(c.r, c.g, c.b, 1);
+      const n1 = valueNoise(x * 0.045, z * 0.045, 3);
+      const n2 = valueNoise(x * 0.19, z * 0.19, 9);
+      let c = Color3.Lerp(cA, cB, n1).scale(0.9 + 0.2 * n2);
+      c = Color3.Lerp(c, cSlope.scale(0.9 + 0.2 * n2), smooth((rel - 5) / (pal.peakAt * 0.4)));
+      c = Color3.Lerp(c, cPeak.scale(0.92 + 0.16 * n1), smooth((rel - pal.peakAt * 0.55) / (pal.peakAt * 0.45)));
+      if (sea) {
+        const above = y - sea.level;
+        if (above < 1.8) c = Color3.Lerp(cSand, c, smooth((above - 0.5) / 1.3));
+        if (above < 0) c = Color3.Lerp(c, cDeep, smooth(-above / 3));
       }
+      colors.push(c.r, c.g, c.b, 1);
+      return positions.length / 3 - 1;
+    };
+    const cw = (x1 - x0) / N;
+    const ch = (z1 - z0) / N;
+    for (let iz = 0; iz <= N; iz++) {
+      for (let ix = 0; ix <= N; ix++) vertex(x0 + cw * ix, z0 + ch * iz);
+    }
+
+    // Alrededor de los túneles la cuadrícula es más fina: con cuadros grandes el terreno
+    // se metería dentro del túnel y del foso de sus rampas.
+    const area = t.sunkArea(30);
+    // Cada cuadro fino tiene que caber dentro del grosor del muro.
+    const FINE = Math.max(4, Math.ceil(Math.hypot(cw, ch) / 2.9));
+    let px0 = 0;
+    let px1 = 0;
+    let pz0 = 0;
+    let pz1 = 0;
+    if (area) {
+      px0 = Math.max(0, Math.floor((area.x0 - x0) / cw));
+      px1 = Math.min(N, Math.ceil((area.x1 - x0) / cw));
+      pz0 = Math.max(0, Math.floor((area.z0 - z0) / ch));
+      pz1 = Math.min(N, Math.ceil((area.z1 - z0) / ch));
     }
     for (let iz = 0; iz < N; iz++) {
       for (let ix = 0; ix < N; ix++) {
+        if (ix >= px0 && ix < px1 && iz >= pz0 && iz < pz1) continue;
         const a = iz * (N + 1) + ix;
         const b = a + 1;
         const c = a + N + 1;
@@ -328,8 +473,57 @@ export class World implements SceneryHost {
         indices.push(a, b, c, b, d, c);
       }
     }
+    /** Puntos del borde de la zona fina: [punto, vecino grueso a, vecino grueso b, fracción entre los dos]. */
+    const seam: [number, number, number, number][] = [];
+    if (px1 > px0 && pz1 > pz0) {
+      const nx = (px1 - px0) * FINE;
+      const nz = (pz1 - pz0) * FINE;
+      const base = positions.length / 3;
+      const coarse = (ix: number, iz: number) => iz * (N + 1) + ix;
+      for (let jz = 0; jz <= nz; jz++) {
+        for (let jx = 0; jx <= nx; jx++) {
+          const v = vertex(x0 + cw * (px0 + jx / FINE), z0 + ch * (pz0 + jz / FINE));
+          const onZ = jz === 0 || jz === nz;
+          const onX = jx === 0 || jx === nx;
+          if (!onZ && !onX) continue;
+          // En el borde, el punto fino toma la altura y el color de la línea entre los dos puntos gruesos
+          // que tiene a los lados: así las dos cuadrículas calzan sin dejar rendijas.
+          const along = onZ ? jx : jz;
+          const lo = Math.floor(along / FINE);
+          const hi = Math.ceil(along / FINE);
+          const f = along / FINE - lo;
+          const a = onZ ? coarse(px0 + lo, pz0 + jz / FINE) : coarse(px0 + jx / FINE, pz0 + lo);
+          const b = onZ ? coarse(px0 + hi, pz0 + jz / FINE) : coarse(px0 + jx / FINE, pz0 + hi);
+          positions[v * 3 + 1] = positions[a * 3 + 1] + (positions[b * 3 + 1] - positions[a * 3 + 1]) * f;
+          for (let q = 0; q < 3; q++) colors[v * 4 + q] = colors[a * 4 + q] + (colors[b * 4 + q] - colors[a * 4 + q]) * f;
+          seam.push([v, a, b, f]);
+        }
+      }
+      for (let jz = 0; jz < nz; jz++) {
+        for (let jx = 0; jx < nx; jx++) {
+          const a = base + jz * (nx + 1) + jx;
+          const b = a + 1;
+          const c = a + nx + 1;
+          const d = c + 1;
+          indices.push(a, b, c, b, d, c);
+        }
+      }
+    }
     const normals: number[] = [];
     VertexData.ComputeNormals(positions, indices, normals);
+    // En la costura, cada cuadrícula solo conoce sus propios triángulos: se promedian las normales
+    // de los dos lados para que la luz no marque una raya.
+    const sum = new Map<number, [number, number, number]>();
+    for (const [v, a, , f] of seam) {
+      if (f !== 0) continue;
+      const n: [number, number, number] = [normals[v * 3] + normals[a * 3], normals[v * 3 + 1] + normals[a * 3 + 1], normals[v * 3 + 2] + normals[a * 3 + 2]];
+      const l = Math.hypot(n[0], n[1], n[2]) || 1;
+      sum.set(a, [n[0] / l, n[1] / l, n[2] / l]);
+    }
+    for (const [a, n] of sum) for (let q = 0; q < 3; q++) normals[a * 3 + q] = n[q];
+    for (const [v, a, b, f] of seam) {
+      for (let q = 0; q < 3; q++) normals[v * 3 + q] = normals[a * 3 + q] + (normals[b * 3 + q] - normals[a * 3 + q]) * f;
+    }
     const vd = new VertexData();
     vd.positions = positions;
     vd.indices = indices;
@@ -366,7 +560,8 @@ export class World implements SceneryHost {
     ground.isPickable = false;
     ground.freezeWorldMatrix();
 
-    if (sea && pal.water) {
+    const river = t.def.river;
+    if (pal.water && (sea || (river && t.river))) {
       const waves = this.mats.texture('tex-water', 256, 256, (ctx, w, h) => {
         const rnd = seededRandom('water');
         ctx.fillStyle = '#ffffff';
@@ -392,10 +587,53 @@ export class World implements SceneryHost {
       wm.specularColor = new Color3(0.35, 0.35, 0.35);
       wm.specularPower = 48;
       wm.alpha = 0.84;
-      const water = MeshBuilder.CreateGround('water', { width: 5000, height: 5000 }, this.scene);
-      water.position.set((x0 + x1) / 2, sea.level, (z0 + z1) / 2);
-      water.material = wm;
-      water.isPickable = false;
+      if (sea) {
+        const water = MeshBuilder.CreateGround('water', { width: 5000, height: 5000 }, this.scene);
+        water.position.set((x0 + x1) / 2, sea.level, (z0 + z1) / 2);
+        water.material = wm;
+        water.isPickable = false;
+      }
+      if (river && t.river) {
+        // El río es una cinta de agua que sigue su cauce, a la altura de la calle menos lo que baje la orilla.
+        const r = t.river;
+        const half = river.half + 4;
+        const wp: number[] = [];
+        const wn: number[] = [];
+        const wu: number[] = [];
+        const wi: number[] = [];
+        const count = r.length / 2;
+        for (let i = 0; i < count; i++) {
+          const ax = r[Math.max(0, i - 1) * 2];
+          const az = r[Math.max(0, i - 1) * 2 + 1];
+          const bx = r[Math.min(count - 1, i + 1) * 2];
+          const bz = r[Math.min(count - 1, i + 1) * 2 + 1];
+          const l = Math.hypot(bx - ax, bz - az) || 1;
+          const nx = (bz - az) / l;
+          const nz = -(bx - ax) / l;
+          const x = r[i * 2];
+          const z = r[i * 2 + 1];
+          t.heightAt(x, z);
+          const y = t.lastRoad + river.level;
+          for (const side of [-1, 1]) {
+            wp.push(x + nx * side * half, y, z + nz * side * half);
+            wn.push(0, 1, 0);
+            wu.push((x + nx * side * half) / 5000, (z + nz * side * half) / 5000);
+          }
+          if (i > 0) {
+            const a = (i - 1) * 2;
+            wi.push(a, a + 1, a + 2, a + 1, a + 3, a + 2, a + 2, a + 1, a, a + 2, a + 3, a + 1);
+          }
+        }
+        const wd = new VertexData();
+        wd.positions = wp;
+        wd.normals = wn;
+        wd.uvs = wu;
+        wd.indices = wi;
+        const water = new Mesh('river', this.scene);
+        wd.applyToMesh(water);
+        water.material = wm;
+        water.isPickable = false;
+      }
       this.animate((dt) => {
         waves.uOffset += dt * 0.012;
         waves.vOffset += dt * 0.007;
@@ -425,25 +663,37 @@ export class World implements SceneryHost {
       else indices.push(i3, i2, i1);
     };
 
+    // Una vuelta cerrada se une con su principio; un recorrido abierto, no.
+    // En un recorrido largo se usa una muestra de cada dos: son la mitad de puntos y no se nota.
+    const ids: number[] = [];
+    if (t.open) {
+      const step = N > 1100 ? 2 : 1;
+      for (let i = 0; i < N - 1; i += step) ids.push(i);
+      ids.push(N - 1);
+    } else {
+      for (let i = 0; i <= N; i++) ids.push(i);
+    }
+    const rings = ids.length;
     for (const band of bands) {
       const base = positions.length / 3;
-      for (let i = 0; i <= N; i++) {
+      for (const i of ids) {
         const p = t.samples[i % N];
         const v = (i * t.ds) / vTile;
         for (const [rail, u] of [
           [band.a, band.u0 ?? 0],
           [band.b, band.u1 ?? 1],
         ] as [Rail, number][]) {
-          const x = p.x + p.nx * rail.lat;
-          const z = p.z + p.nz * rail.lat;
+          const lat = rail.atWall ? rail.lat - Math.sign(rail.lat) * (BARRIER_AT - t.wall[i % N]) : rail.lat;
+          const x = p.x + p.nx * lat;
+          const z = p.z + p.nz * lat;
           positions.push(x, t.elev[i % N] + rail.y, z);
           uvs.push(u, v);
         }
       }
       const sign = Math.sign(band.a.lat + band.b.lat) || 1;
-      for (let i = 0; i < N; i++) {
-        const p = t.samples[i];
-        const a0 = base + i * 2;
+      for (let j = 0; j < rings - 1; j++) {
+        const p = t.samples[ids[j] % N];
+        const a0 = base + j * 2;
         const dir = band.face === 'in' ? -sign : sign;
         const wx = band.face === 'up' ? 0 : p.nx * dir;
         const wy = band.face === 'up' ? 1 : 0;
@@ -484,8 +734,14 @@ export class World implements SceneryHost {
       ctx.fillStyle = pal.line;
       ctx.fillRect(6, 0, 6, h);
       ctx.fillRect(w - 12, 0, 6, h);
-      ctx.fillStyle = '#f2c200';
-      ctx.fillRect(w / 2 - 3, 0, 6, h * 0.5);
+      const lanes = t.def.lanes ?? 2;
+      if (lanes <= 2) {
+        ctx.fillStyle = '#f2c200';
+        ctx.fillRect(w / 2 - 3, 0, 6, h * 0.5);
+      } else {
+        // Avenida de un solo sentido: rayas blancas entre carril y carril.
+        for (let i = 1; i < lanes; i++) ctx.fillRect(9 + ((w - 18) * i) / lanes - 2, 0, 4, h * 0.5);
+      }
     });
     const roadMat = new StandardMaterial('roadMat', this.scene);
     roadMat.diffuseTexture = roadTex;
@@ -515,7 +771,7 @@ export class World implements SceneryHost {
     shoulderMat.specularColor = Color3.Black();
     const shoulders: Band[] = [];
     for (const s of [-1, 1]) {
-      shoulders.push({ a: { lat: s * (hw + 1.5), y: -0.14 }, b: { lat: s * (hw + BARRIER_AT), y: -0.08 }, face: 'up', u0: 0, u1: 0.39 });
+      shoulders.push({ a: { lat: s * (hw + 1.5), y: -0.14 }, b: { lat: s * (hw + BARRIER_AT), y: -0.08, atWall: true }, face: 'up', u0: 0, u1: 0.39 });
     }
     this.bands('shoulders', shoulders, 14, shoulderMat);
 
@@ -537,9 +793,9 @@ export class World implements SceneryHost {
     const b1 = b0 + 0.45;
     const barriers: Band[] = [];
     for (const s of [-1, 1]) {
-      barriers.push({ a: { lat: s * b0, y: -0.3 }, b: { lat: s * b0, y: 0.95 }, face: 'in' });
-      barriers.push({ a: { lat: s * b0, y: 0.95 }, b: { lat: s * b1, y: 0.95 }, face: 'up', u0: 0.78, u1: 0.95 });
-      barriers.push({ a: { lat: s * b1, y: -1.2 }, b: { lat: s * b1, y: 0.95 }, face: 'out' });
+      barriers.push({ a: { lat: s * b0, y: -0.3, atWall: true }, b: { lat: s * b0, y: 0.95, atWall: true }, face: 'in' });
+      barriers.push({ a: { lat: s * b0, y: 0.95, atWall: true }, b: { lat: s * b1, y: 0.95, atWall: true }, face: 'up', u0: 0.78, u1: 0.95 });
+      barriers.push({ a: { lat: s * b1, y: -1.2, atWall: true }, b: { lat: s * b1, y: 0.95, atWall: true }, face: 'out' });
     }
     this.bands('barriers', barriers, 6, barrierMat);
   }
@@ -638,10 +894,11 @@ export class World implements SceneryHost {
 
   private buildStart(kit: Kit): void {
     const t = this.track;
-    const p = t.samples[0];
+    const i0 = t.indexAt(t.startS);
+    const p = t.samples[i0];
     const yaw = Math.atan2(p.tx, p.tz);
     const hw = t.halfWidth;
-    const y0 = t.elev[0];
+    const y0 = t.elev[i0];
 
     // Línea de meta a cuadros.
     const checker = this.mats.texture(
@@ -669,7 +926,7 @@ export class World implements SceneryHost {
     line.isPickable = false;
 
     // Pórtico de salida.
-    const post = hw + BARRIER_AT + 0.25;
+    const post = hw + t.wall[i0] + 0.25;
     kit.at(p.x, p.z, yaw, y0);
     for (const sx of [-post, post]) {
       kit.box('#2d3748', 0.7, 11.6, 0.7, sx, 5.6, 0);
@@ -726,6 +983,32 @@ export class World implements SceneryHost {
       this.startLights.push(light);
     }
     this.setStartLights(0);
+
+    // En un recorrido por tramos: un pórtico al empezar cada tramo y la meta al final, con su línea a cuadros.
+    const route = t.def.route;
+    if (!route) return;
+    const gate = (s: number, text: string, sub: string, bg: string) => {
+      const i = t.indexAt(s);
+      const q = t.samples[i];
+      const half = hw + t.wall[i] + 0.25;
+      kit.at(q.x, q.z, Math.atan2(q.tx, q.tz), t.elev[i]);
+      for (const sx of [-half, half]) {
+        kit.box('#2d3748', 0.7, 10.6, 0.7, sx, 5.1, 0);
+        kit.box('#fcd116', 1.0, 0.6, 1.0, sx, 0.2, 0);
+      }
+      kit.box('#1a202c', half * 2 + 0.7, 2.6, 0.5, 0, 9.3, 0);
+      kit.sign(this.mats.sign({ text, sub, ratio: 5.2, bg, fg: '#ffffff' }), 12.5, 2.4, 0, 9.3, -0.3, true);
+      kit.done();
+    };
+    t.marks.forEach((s, n) => gate(s, `TRAMO ${n + 2}`, route.sections[n + 1] ?? '', '#0b1f4d'));
+    gate(t.finishS, 'META', t.def.city, '#ce1126');
+    const fi = t.indexAt(t.finishS);
+    const fp = t.samples[fi];
+    const finish = MeshBuilder.CreateGround('finishLine', { width: hw * 2, height: 2.2 }, this.scene);
+    finish.position.set(fp.x, t.elev[fi] + 0.03, fp.z);
+    finish.rotation.y = Math.atan2(fp.tx, fp.tz);
+    finish.material = lineMat;
+    finish.isPickable = false;
   }
 
   // ------------------------------------------------------------ vallas
@@ -906,7 +1189,7 @@ export class World implements SceneryHost {
 
     for (const spot of itemBoxPositions(this.track)) {
       const node = new TransformNode('itemBox', this.scene);
-      const groundY = this.track.surfaceAt(spot.x, spot.z);
+      const groundY = this.track.surfaceAt(spot.x, spot.z, spot.idx);
       const baseY = groundY + 1.25;
       node.position.set(spot.x, baseY, spot.z);
       const blob = this.blob(2.6, 2.6);
@@ -949,14 +1232,225 @@ export class World implements SceneryHost {
     m.specularPower = 28;
     base.material = m;
     base.isPickable = false;
+    this.coinBase = base;
 
     coinPositions(this.track).forEach((spot, i) => {
       const mesh = i === 0 ? base : base.createInstance(`coin${i}`);
       mesh.isPickable = false;
-      const baseY = this.track.surfaceAt(spot.x, spot.z) + 1.05;
+      const baseY = this.track.surfaceAt(spot.x, spot.z, spot.idx) + 1.05;
       mesh.position.set(spot.x, baseY, spot.z);
       this.coins.push({ mesh, baseY });
     });
+  }
+
+  // ------------------------------------------------------------ obras en la vía
+
+  /** Vallas de obra: dos tablas a rayas naranjas sobre patas, con su letrero y sus luces. */
+  private buildWorks(): void {
+    const spots = worksPositions(this.track);
+    if (spots.length === 0) return;
+    const scene = this.scene;
+    const stripes = this.mats.texture('tex-works', 128, 32, (ctx, w, h) => {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, w, h);
+      ctx.fillStyle = '#f97316';
+      for (let x = -h; x < w + h; x += 32) {
+        ctx.beginPath();
+        ctx.moveTo(x, h);
+        ctx.lineTo(x + 16, h);
+        ctx.lineTo(x + 16 + h, 0);
+        ctx.lineTo(x + h, 0);
+        ctx.fill();
+      }
+    });
+    const boardMat = new StandardMaterial('worksBoard', scene);
+    boardMat.diffuseTexture = stripes;
+    boardMat.emissiveColor = new Color3(0.35, 0.35, 0.35);
+    boardMat.specularColor = Color3.Black();
+    const lamp = new StandardMaterial('worksLamp', scene);
+    lamp.diffuseColor = Color3.Black();
+    lamp.emissiveColor = new Color3(1, 0.62, 0.05);
+    lamp.disableLighting = true;
+    this.worksLamp = lamp;
+    const signMat = this.mats.get(this.mats.sign({ text: 'OBRA', ratio: 2.6, bg: '#f59e0b', fg: '#111827' }));
+
+    const W = WORKS.half * 2;
+    const box = (w: number, h: number, d: number, x: number, y: number, z: number, rx = 0) => {
+      const m = MeshBuilder.CreateBox('w', { width: w, height: h, depth: d }, scene);
+      m.position.set(x, y, z);
+      m.rotation.x = rx;
+      return m;
+    };
+    const boards = Mesh.MergeMeshes([box(W, 0.7, 0.12, 0, 1.3, 0), box(W, 0.45, 0.12, 0, 0.62, 0)], true, true) as Mesh;
+    boards.material = boardMat;
+    const legs: Mesh[] = [];
+    for (const lx of [-W / 2 + 0.25, W / 2 - 0.25]) {
+      legs.push(box(0.14, 1.9, 0.14, lx, 0.9, 0.3, -0.3), box(0.14, 1.9, 0.14, lx, 0.9, -0.3, 0.3));
+    }
+    legs.push(box(0.1, 1.0, 0.1, 0, 2.1, 0));
+    const frame = Mesh.MergeMeshes(legs, true, true) as Mesh;
+    frame.material = this.mats.get('#4a5568');
+    const bulbs = Mesh.MergeMeshes(
+      [-W / 2 + 0.25, W / 2 - 0.25].map((lx) => {
+        const b = MeshBuilder.CreateSphere('b', { diameter: 0.5, segments: 6 }, scene);
+        b.position.set(lx, 1.95, 0);
+        return b;
+      }),
+      true,
+      true,
+    ) as Mesh;
+    bulbs.material = lamp;
+    const front = MeshBuilder.CreatePlane('s', { width: 2.6, height: 1.0 }, scene);
+    front.position.set(0, 2.55, -0.02);
+    const back = MeshBuilder.CreatePlane('s', { width: 2.6, height: 1.0 }, scene);
+    back.position.set(0, 2.55, 0.02);
+    back.rotation.y = Math.PI;
+    const sign = Mesh.MergeMeshes([front, back], true, true) as Mesh;
+    sign.material = signMat;
+    const parts = [boards, frame, bulbs, sign];
+    for (const part of parts) part.isPickable = false;
+
+    spots.forEach((spot, i) => {
+      const p = this.track.samples[spot.idx];
+      const node = new TransformNode('works', scene);
+      node.position.set(spot.x, this.track.surfaceAt(spot.x, spot.z, spot.idx), spot.z);
+      node.rotation.y = Math.atan2(p.tx, p.tz);
+      for (const part of parts) {
+        const mesh = i === 0 ? part : part.createInstance('w');
+        mesh.parent = node;
+        mesh.isPickable = false;
+      }
+      this.works.push({ node, fall: 0, down: false });
+    });
+  }
+
+  /** Dice cuáles vallas de obra están tumbadas (`down` trae sus índices; null = todas paradas). */
+  setWorks(down: ReadonlySet<number> | null): void {
+    this.works.forEach((w, i) => {
+      w.down = !!down && down.has(i);
+    });
+  }
+
+  // ------------------------------------------------------------ efectos sobre los karts
+
+  /** Poder de las monedas: una moneda salta sobre el kart, gira en el aire y le cae encima con un destello. */
+  coinToss(view: KartView, onLand?: () => void): void {
+    if (!this.coinBase) return;
+    // Una copia de la moneda de la pista (nace donde está la original: se centra sobre el kart).
+    const coin = this.coinBase.clone('toss');
+    coin.parent = view.root;
+    coin.position.set(0, 1.5, 0);
+    coin.rotation.set(0, 0, 0);
+    coin.setEnabled(true);
+    coin.isPickable = false;
+    const life = 0.85;
+    let t = 0;
+    const step = (dt: number) => {
+      t += dt;
+      const f = Math.min(1, t / life);
+      coin.position.y = 1.5 + 4.4 * 4 * f * (1 - f);
+      coin.rotation.y += dt * 20;
+      const size = 1.9 - 0.5 * f;
+      coin.scaling.setAll(size);
+      if (f < 1) return;
+      coin.dispose();
+      const i = this.animations.indexOf(step);
+      if (i >= 0) this.animations.splice(i, 1);
+      this.sparkle(view.root, 1.4, '#fcd116');
+      onLand?.();
+    };
+    this.animations.push(step);
+  }
+
+  /** Destello corto pegado a algo que se mueve: un anillo que se abre y se desvanece. */
+  private sparkle(parent: TransformNode, y: number, color: string): void {
+    const mat = new StandardMaterial('sparkMat', this.scene);
+    mat.disableLighting = true;
+    mat.emissiveColor = hex(color);
+    mat.diffuseColor = Color3.Black();
+    mat.backFaceCulling = false;
+    const ring = MeshBuilder.CreateTorus('spark', { diameter: 1.4, thickness: 0.22, tessellation: 24 }, this.scene);
+    ring.material = mat;
+    ring.parent = parent;
+    ring.position.y = y;
+    ring.isPickable = false;
+    let t = 0;
+    const step = (dt: number) => {
+      t += dt;
+      const f = Math.min(1, t / 0.4);
+      ring.scaling.set(1 + f * 2.2, 1, 1 + f * 2.2);
+      ring.position.y = y + f * 0.8;
+      mat.alpha = 1 - f;
+      if (f < 1) return;
+      ring.dispose(false, true);
+      const i = this.animations.indexOf(step);
+      if (i >= 0) this.animations.splice(i, 1);
+    };
+    this.animations.push(step);
+  }
+
+  /**
+   * Muestra con qué le pegaron a un kart, para que se alcance a ver: la llanta rebota hacia arriba
+   * girando, el aceite salpica, la valla salta en pedazos. Lo ven todos.
+   */
+  impact(x: number, z: number, idx: number, by: HitCause): void {
+    const y = this.track.surfaceAt(x, z, idx);
+    const tint: Record<HitCause, string> = {
+      tire: '#ffffff',
+      homing: '#ff5a4d',
+      leader: '#f6c90e',
+      blast: '#f6c90e',
+      oil: '#6b4fa0',
+      ram: '#1d5fd1',
+      works: '#f97316',
+    };
+    this.blast(x, z, idx, 3.4, tint[by]);
+
+    const things: { node: TransformNode; vx: number; vz: number; up: number; spin: number }[] = [];
+    if (by === 'tire' || by === 'homing' || by === 'leader') {
+      // La llanta que pegó sale rebotada, bien grande, por encima del kart.
+      const view = this.createProjectile(by === 'tire' ? 'straight' : by);
+      view.root.position.set(x, y + 0.6, z);
+      view.root.scaling.setAll(1.5);
+      const a = Math.random() * Math.PI * 2;
+      things.push({ node: view.root, vx: Math.sin(a) * 2.2, vz: Math.cos(a) * 2.2, up: 13, spin: 15 });
+    } else if (by === 'oil' || by === 'works') {
+      const colors = by === 'oil' ? ['#0b0b12', '#1a1326'] : ['#f97316', '#ffffff', '#f97316'];
+      for (let i = 0; i < 7; i++) {
+        const piece =
+          by === 'oil'
+            ? MeshBuilder.CreateSphere('drop', { diameter: 0.5 + Math.random() * 0.4, segments: 4 }, this.scene)
+            : MeshBuilder.CreateBox('plank', { width: 1.5, height: 0.3, depth: 0.12 }, this.scene);
+        piece.material = this.mats.get(colors[i % colors.length]);
+        piece.isPickable = false;
+        const node = new TransformNode('bit', this.scene);
+        piece.parent = node;
+        node.position.set(x, y + 0.8, z);
+        const a = (i / 7) * Math.PI * 2 + Math.random();
+        const v = 4 + Math.random() * 4;
+        things.push({ node, vx: Math.sin(a) * v, vz: Math.cos(a) * v, up: 7 + Math.random() * 5, spin: 8 + Math.random() * 8 });
+      }
+    }
+    if (things.length === 0) return;
+    const life = 0.95;
+    let t = 0;
+    const step = (dt: number) => {
+      t += dt;
+      const f = Math.min(1, t / life);
+      for (const th of things) {
+        th.node.position.x += th.vx * dt;
+        th.node.position.z += th.vz * dt;
+        th.node.position.y = y + 0.6 + th.up * t - 15 * t * t;
+        th.node.rotation.x += th.spin * dt;
+        th.node.rotation.z += th.spin * 0.6 * dt;
+        if (f > 0.75) th.node.scaling.scaleInPlace(Math.max(0.01, 1 - dt * 5));
+      }
+      if (f < 1) return;
+      for (const th of things) th.node.dispose(false, false);
+      const i = this.animations.indexOf(step);
+      if (i >= 0) this.animations.splice(i, 1);
+    };
+    this.animations.push(step);
   }
 
   // ------------------------------------------------------------ karts y objetos
@@ -1082,6 +1576,8 @@ export class World implements SceneryHost {
       shield,
       camLift: layout.camLift,
       paint,
+      bubble: [layout.shadow[0] * 0.43, layout.height * 0.6 + 0.3, layout.shadow[1] * 0.47, layout.height * 0.45],
+      aura: null,
       dispose: () => {
         labelPlane?.dispose(false, true);
         root.dispose();
@@ -1114,7 +1610,7 @@ export class World implements SceneryHost {
     const lift = new TransformNode('lift', this.scene);
     lift.parent = root;
     const color = kind === 'leader' ? '#f6c90e!0.55' : kind === 'homing' ? '#e53e3e!0.45' : '#26282c';
-    const size = kind === 'leader' ? 1.5 : 1.15;
+    const size = kind === 'leader' ? 1.75 : 1.15;
     const tire = MeshBuilder.CreateTorus('tire', { diameter: size, thickness: size * 0.4, tessellation: 16 }, this.scene);
     tire.material = this.mats.get(color);
     tire.rotation.x = Math.PI / 2;
@@ -1127,6 +1623,34 @@ export class World implements SceneryHost {
     hub.parent = lift;
     hub.position.y = size * 0.55;
     hub.isPickable = false;
+    if (kind === 'leader') {
+      // La dorada mete miedo: púas rojas por todo el borde y a los lados, y un resplandor rojo alrededor.
+      const spikeMat = this.mats.get('#d11a1a!0.7');
+      const cy = size * 0.55;
+      const reach = size * 0.5 + size * 0.2;
+      for (let i = 0; i < 12; i++) {
+        const a = (i / 12) * Math.PI * 2;
+        const spike = MeshBuilder.CreateCylinder('spike', { diameterTop: 0, diameterBottom: size * 0.24, height: size * 0.62, tessellation: 5 }, this.scene);
+        spike.material = spikeMat;
+        spike.parent = lift;
+        spike.position.set(Math.cos(a) * (reach + size * 0.25), cy + Math.sin(a) * (reach + size * 0.25), 0);
+        spike.rotation.z = a - Math.PI / 2;
+        spike.isPickable = false;
+      }
+      for (const side of [-1, 1]) {
+        const spike = MeshBuilder.CreateCylinder('spike', { diameterTop: 0, diameterBottom: size * 0.3, height: size * 0.7, tessellation: 5 }, this.scene);
+        spike.material = spikeMat;
+        spike.parent = lift;
+        spike.position.set(0, cy, side * size * 0.45);
+        spike.rotation.x = (side * Math.PI) / 2;
+        spike.isPickable = false;
+      }
+      const aura = MeshBuilder.CreateSphere('aura', { diameter: size * 2.5, segments: 8 }, this.scene);
+      aura.material = this.mats.get('#ff2d1a@0.2!1');
+      aura.parent = lift;
+      aura.position.y = cy;
+      aura.isPickable = false;
+    }
     const shadow = this.blob(size * 1.7, size * 1.7);
     shadow.parent = root;
     shadow.position.y = 0.06;
@@ -1137,7 +1661,7 @@ export class World implements SceneryHost {
    * Mancha de aceite: un manchón irregular con salpicaduras, distinto en cada derrame.
    * @param seed número que decide la forma (el id del derrame)
    */
-  createHazard(x: number, z: number, seed: number): Mesh {
+  createHazard(x: number, z: number, seed: number, idx: number): Mesh {
     const rnd = seededRandom(`oil-${seed}`);
     const positions: number[] = [];
     const indices: number[] = [];
@@ -1186,15 +1710,15 @@ export class World implements SceneryHost {
     }
     mesh.material = m;
     mesh.rotation.y = rnd() * Math.PI * 2;
-    mesh.position.set(x, this.track.surfaceAt(x, z) + 0.05, z);
+    mesh.position.set(x, this.track.surfaceAt(x, z, idx) + 0.05, z);
     mesh.isPickable = false;
     return mesh;
   }
 
   /** Rayo que cae sobre un punto: un zigzag brillante y un destello. */
-  bolt(x: number, z: number): void {
+  bolt(x: number, z: number, idx: number): void {
     const scene = this.scene;
-    const y = this.track.surfaceAt(x, z);
+    const y = this.track.surfaceAt(x, z, idx);
     const mat = new StandardMaterial('boltMat', scene);
     mat.disableLighting = true;
     mat.emissiveColor = new Color3(1, 0.97, 0.6);
@@ -1227,16 +1751,16 @@ export class World implements SceneryHost {
       }
     };
     this.animations.push(step);
-    this.blast(x, z, 4, '#fff7a8');
+    this.blast(x, z, idx, 4, '#fff7a8');
   }
 
   /**
    * Onda expansiva: un anillo que crece y se desvanece, con un destello en el centro.
    * @param radius hasta dónde llega el anillo
    */
-  blast(x: number, z: number, radius: number, color = '#fcd116'): void {
+  blast(x: number, z: number, idx: number, radius: number, color = '#fcd116'): void {
     const scene = this.scene;
-    const y = this.track.surfaceAt(x, z);
+    const y = this.track.surfaceAt(x, z, idx);
     const c = hex(color);
     const ringMat = new StandardMaterial('blastMat', scene);
     ringMat.disableLighting = true;
